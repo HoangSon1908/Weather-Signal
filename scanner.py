@@ -19,6 +19,10 @@ st.set_page_config(
 
 # ======================== FIXED STRATEGY CONSTANTS ========================
 DEFAULT_WALLET = "BeresBalu"
+DEFAULT_MULT = 0.05       # 5% vốn ví gốc ($50-$100 -> $2.5-$5.0)
+DEFAULT_MIN_BET = 2.5     # Giữ nguyên ngưỡng lọc ví gốc >= $50 ($2.5 / 0.05)
+DEFAULT_MAX_CAP = 5.0     # Khóa trần $5/kèo (tương ứng $100 ví gốc)
+
 MIN_PROB = 0.45           # Sàn cửa dưới 45% (bỏ nhóm <40¢ thua lỗ)
 MAX_PROB = 0.80           # Trần cửa trên 80% (bỏ nhóm >80¢ hòa vốn)
 BASE_SLIP_CENTS = 2.0     # Trượt giá Maker tối đa cơ sở (2.0¢)
@@ -498,7 +502,7 @@ def scan_weather_signals(
             gate, reason = "Cửa 2: Phạm vi", f"Chặn cửa {r['outcome']} (Chỉ theo Yes)"
             funnel["drop_scope"] += 1
         elif raw_bet < min_bet:
-            gate, reason = "Cửa 3: Vốn & Giá", f"Vốn ví nhỏ (${r['cost']:,.1f} → ${raw_bet:.2f} < ${min_bet:.0f})"
+            gate, reason = "Cửa 3: Vốn & Giá", f"Vốn ví nhỏ (${r['cost']:,.1f} → ${raw_bet:.2f} < ${min_bet:.1f})"
             funnel["drop_sizing"] += 1
         elif r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB:
             gate, reason = "Cửa 3: Vốn & Giá", f"Ngoài dải 45–80% ({r['avg_p'] * 100:.1f}¢)"
@@ -618,7 +622,7 @@ def apply_entered_state(df: pd.DataFrame, entered: dict[str, float], min_bet: fl
             if delta >= min_bet - 1e-6:
                 flags.append(False)
                 to_place.append(delta)
-                actions.append(f"➕ BƠM +${delta:.2f} (đã vào ${prev:.0f}) | {r['base_action']}")
+                actions.append(f"➕ BƠM +${delta:.2f} (đã vào ${prev:.2f}) | {r['base_action']}")
             else:
                 flags.append(True)
                 to_place.append(0.0)
@@ -656,14 +660,14 @@ with st.sidebar:
         "Hệ số nhân vốn",
         min_value=0.01,
         max_value=1.00,
-        value=0.10,
+        value=DEFAULT_MULT,
         step=0.01,
         format="%.2f",
-        help="0.10x = vào 10% vốn ví gốc ($50–$100 -> $5–$10)",
+        help="0.05x = vào 5% vốn ví gốc ($50–$100 -> $2.5–$5.0)",
     )
     c1, c2 = st.columns(2)
-    min_in = c1.number_input("Min ($)", min_value=1.0, value=5.0, step=1.0)
-    cap_in = c2.number_input("Trần ($)", min_value=2.0, value=10.0, step=1.0)
+    min_in = c1.number_input("Min ($)", min_value=1.0, value=DEFAULT_MIN_BET, step=0.5, format="%.1f")
+    cap_in = c2.number_input("Trần ($)", min_value=2.0, value=DEFAULT_MAX_CAP, step=0.5, format="%.1f")
     min_res_h = st.number_input(
         "Chặn sát giờ Resolve (h)",
         min_value=0.0,
@@ -681,7 +685,7 @@ with st.sidebar:
     st.markdown(
         f"""
 * **Loại kèo:** Chỉ **WEATHER_TEMP — Cửa Yes**
-* **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ **`${min_in:.0f} – ${cap_in:.0f}`**
+* **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ **`${min_in:.1f} – ${cap_in:.1f}`**
 * **Dải giá mua:** `45% – 80%`
 * **Phí Taker Weather:** `1%` (`0.01 × p × (1 - p)`)
 * **Bảo vệ:** Chặn `< {min_res_h:.0f}h` trước Resolve, Hedge 2 đầu, trượt `> {BASE_SLIP_CENTS:.1f}¢` & kèo cũ `> {STALE_HOURS:.0f}h`
@@ -704,7 +708,7 @@ with st.expander("📖 Xem nhanh cơ chế vận hành (Chỉ đọc)", expanded
     g1, g2, g3, g4 = st.columns(4)
     g1.markdown("**1. Vệ sinh tín hiệu**\n- Bỏ kèo đã xong (≤2¢ / ≥98¢)\n- Bỏ kèo sát giờ Resolve địa phương\n- Bỏ kèo ví gốc Hedge 2 đầu")
     g2.markdown("**2. Phạm vi Weather**\n- Chỉ quét kèo nhiệt độ (`WEATHER_TEMP`)\n- Khóa cứng cửa **Yes** (bỏ cửa `No`)")
-    g3.markdown("**3. Lọc vốn & dải giá**\n- Ví gốc giữ ≥ `$50` (tương ứng `$5` ở `0.10x`)\n- Giá ví gốc trong `45¢ – 80¢`\n- Trần `$10` / kèo")
+    g3.markdown(f"**3. Lọc vốn & dải giá**\n- Ví gốc giữ ≥ `${min_whale:,.0f}` (tương ứng `${min_in:.1f}` ở `{mult_in:.2f}x`)\n- Giá ví gốc trong `45¢ – 80¢`\n- Trần `${cap_in:.1f}` / kèo")
     g4.markdown("**4. Soi sổ lệnh CLOB**\n- ⚡ MUA NGAY: Ask ≤ mức hòa vốn phí `1%`\n- 🎯 KÊ LIMIT: Kê chờ để tiết kiệm spread\n- 🟡 QUÁ TRƯỢT: Đẩy xuống bảng 2, cấm đu giá")
 
 b_col, t_col = st.columns([2, 3])
@@ -834,4 +838,3 @@ if res is not None:
                     "reason": "Lý do cụ thể",
                 },
             )
-Evaluating financial feasibility for gaming gear
