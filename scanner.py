@@ -47,6 +47,14 @@ EVENT_SLUG_DATE_RE = re.compile(
     r"^(.+-on-(?:january|february|march|april|may|june|july|august|september|october|november|december)-\d{1,2}(?:-\d{4})?)(?:-.*)?$",
     re.IGNORECASE,
 )
+BRACKET_QUESTION_RE = re.compile(
+    r"\bbe\s+(.+?)\s+on\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b",
+    re.IGNORECASE,
+)
+BRACKET_TEMP_FALLBACK_RE = re.compile(
+    r"([-+]?\d+(?:\.\d+)?(?:\s*(?:-|to)\s*[-+]?\d+(?:\.\d+)?)?\s*°\s*[cf](?:\s*or\s*(?:higher|above|more|lower|below|less))?)",
+    re.IGNORECASE,
+)
 
 MONTH_MAP = {
     "january": 1, "february": 2, "march": 3, "april": 4,
@@ -157,7 +165,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/1.2"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/1.3"})
     return sess
 
 
@@ -264,7 +272,7 @@ def fetch_open_positions(wallet: str) -> list[dict]:
 
 
 def fetch_gamma_meta(cids: list[str], tids: list[str], cache: dict[str, dict]) -> dict[str, dict]:
-    """Lấy event_title, event_slug, endDate từ Gamma API theo lô (chỉ cho kèo đang sống)."""
+    """Lấy event_title, event_slug, market_slug, bracket (groupItemTitle), endDate từ Gamma API."""
     sess = get_session()
     now_ts = time.time()
     need_cids: list[str] = []
@@ -274,7 +282,11 @@ def fetch_gamma_meta(cids: list[str], tids: list[str], cache: dict[str, dict]) -
         if not cid or cid in cid_to_tid:
             continue
         meta = cache.get(cid)
-        if meta is None or (now_ts - float(meta.get("fetched_at", 0))) > GAMMA_CACHE_TTL:
+        if (
+            meta is None
+            or (now_ts - float(meta.get("fetched_at", 0))) > GAMMA_CACHE_TTL
+            or "market_slug" not in meta
+        ):
             need_cids.append(cid)
             cid_to_tid[cid] = tid
 
@@ -290,6 +302,8 @@ def fetch_gamma_meta(cids: list[str], tids: list[str], cache: dict[str, dict]) -
             cache[mcid] = {
                 "event_title": str(ev.get("title") or m.get("groupItemTitle") or "").strip(),
                 "event_slug": str(ev.get("slug") or "").strip(),
+                "market_slug": str(m.get("slug") or "").strip(),
+                "bracket": str(m.get("groupItemTitle") or "").strip(),
                 "end_date": m.get("endDate") or ev.get("endDate"),
                 "fetched_at": now_ts,
             }
@@ -396,12 +410,26 @@ def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
 
 
 def normalize_weather_event_slug(slug: str) -> str:
-    """Cắt bỏ hậu tố mốc nhiệt độ (vd: -14c, -58-59f, -or-higher) nếu lỡ rơi vào market slug."""
+    """Cắt bỏ hậu tố mốc nhiệt độ (vd: -14c, -58-59f, -or-higher) để lấy event_slug cha."""
     s = slug.strip().strip("/")
     if not s:
         return ""
     m = EVENT_SLUG_DATE_RE.match(s)
     return m.group(1) if m else s
+
+
+def extract_bracket_label(gamma_bracket: str, full_title: str) -> str:
+    """Trích xuất nhãn ô nhiệt độ chính xác (vd: 4°C, 12–13°C, 58-59°F, 14°C or higher)."""
+    gb = gamma_bracket.strip()
+    if gb:
+        return gb
+    m_q = BRACKET_QUESTION_RE.search(full_title)
+    if m_q:
+        return m_q.group(1).strip()
+    m_t = BRACKET_TEMP_FALLBACK_RE.search(full_title)
+    if m_t:
+        return m_t.group(1).strip()
+    return "—"
 
 
 # ======================== CORE SCANNER ENGINE ========================
@@ -462,15 +490,29 @@ def scan_weather_signals(
 
         meta = gamma_cache.get(cid, {})
         ev_title = meta.get("event_title", "")
+        bracket = extract_bracket_label(meta.get("bracket", ""), title)
+
         event_slug = str(
             p.get("event_slug")
             or p.get("eventSlug")
             or meta.get("event_slug")
             or ""
         ).strip()
-        if not event_slug:
-            raw_market_slug = str(p.get("slug") or "").strip()
-            event_slug = normalize_weather_event_slug(raw_market_slug)
+        market_slug = str(
+            meta.get("market_slug")
+            or p.get("slug")
+            or ""
+        ).strip()
+
+        if not event_slug and market_slug:
+            event_slug = normalize_weather_event_slug(market_slug)
+
+        if event_slug and market_slug and market_slug != event_slug:
+            market_url = f"https://polymarket.com/event/{event_slug}/{market_slug}"
+        elif event_slug:
+            market_url = f"https://polymarket.com/event/{event_slug}"
+        else:
+            market_url = "https://polymarket.com"
 
         combined = f"{title} | {ev_title}"
         is_weather = bool(TEMP_RE.search(combined))
@@ -495,10 +537,11 @@ def scan_weather_signals(
                 "cid": cid,
                 "tid": tid,
                 "city": city,
+                "bracket": bracket,
                 "title": title,
                 "ev_title": ev_title,
                 "outcome": outcome,
-                "url": f"https://polymarket.com/event/{event_slug}" if event_slug else "https://polymarket.com",
+                "url": market_url,
                 "is_weather": is_weather,
                 "avg_p": avg_p,
                 "cur_p": cur_p,
@@ -814,8 +857,8 @@ if res is not None:
 
     def render_table(df_in: pd.DataFrame, key_prefix: str, chk_label: str) -> None:
         cols = [
-            "pos_key", "entered", "city", "title", "bet_now", "action",
-            "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "cost", "countdown", "ago_str", "url", "target_bet",
+            "pos_key", "entered", "city", "bracket", "bet_now", "action",
+            "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "cost", "countdown", "ago_str", "title", "url", "target_bet",
         ]
         disp = df_in[cols].copy()
         edited = st.data_editor(
@@ -824,13 +867,13 @@ if res is not None:
             use_container_width=True,
             hide_index=True,
             column_order=[
-                "entered", "city", "title", "bet_now", "action",
-                "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "cost", "countdown", "ago_str", "url",
+                "entered", "city", "bracket", "bet_now", "action",
+                "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "cost", "countdown", "ago_str", "title", "url",
             ],
             column_config={
                 "entered": st.column_config.CheckboxColumn(chk_label, default=False),
                 "city": st.column_config.TextColumn("Thành phố", width="small"),
-                "title": st.column_config.TextColumn("Kèo Nhiệt độ (Yes)", width="medium"),
+                "bracket": st.column_config.TextColumn("🌡️ Ô nhiệt độ", width="small"),
                 "bet_now": st.column_config.NumberColumn("Vào ($)", format="$%.2f"),
                 "action": st.column_config.TextColumn("Hướng dẫn", width="medium"),
                 "avg_c": st.column_config.NumberColumn("Ví gốc", format="%.1f¢"),
@@ -840,6 +883,7 @@ if res is not None:
                 "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.1f"),
                 "countdown": st.column_config.TextColumn("Resolve", width="small"),
                 "ago_str": st.column_config.TextColumn("Gom gần nhất", width="small"),
+                "title": st.column_config.TextColumn("Kèo đầy đủ (Yes)", width="medium"),
                 "url": st.column_config.LinkColumn("Link", display_text="Mở ↗"),
             },
             disabled=[c for c in cols if c != "entered"],
@@ -872,7 +916,7 @@ if res is not None:
             f"⚪ Xem chi tiết {len(skipped_df)} kèo ĐANG SỐNG bị lọc bỏ (đã ẩn {fn['drop_dead']} xác 0¢/Hết hạn)",
             expanded=False,
         ):
-            d_sk = skipped_df[["gate", "city", "title", "outcome", "cost", "avg_p", "countdown", "reason", "url"]].copy()
+            d_sk = skipped_df[["gate", "city", "bracket", "title", "outcome", "cost", "avg_p", "countdown", "reason", "url"]].copy()
             d_sk["avg_p"] = (d_sk["avg_p"] * 100.0).round(1)
             st.dataframe(
                 d_sk,
@@ -881,6 +925,7 @@ if res is not None:
                 column_config={
                     "gate": "Cửa lọc chặn",
                     "city": "Thành phố",
+                    "bracket": "🌡️ Ô nhiệt độ",
                     "title": "Kèo",
                     "outcome": "Cửa",
                     "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.1f"),
