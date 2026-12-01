@@ -19,10 +19,6 @@ st.set_page_config(
 
 # ======================== FIXED STRATEGY CONSTANTS ========================
 DEFAULT_WALLET = "BeresBalu"
-DEFAULT_MULT = 0.05       # 5% vốn ví gốc ($50-$100 -> $2.5-$5.0)
-DEFAULT_MIN_BET = 2.5     # Giữ nguyên ngưỡng lọc ví gốc >= $50 ($2.5 / 0.05)
-DEFAULT_MAX_CAP = 5.0     # Khóa trần $5/kèo (tương ứng $100 ví gốc)
-
 MIN_PROB = 0.45           # Sàn cửa dưới 45% (bỏ nhóm <40¢ thua lỗ)
 MAX_PROB = 0.80           # Trần cửa trên 80% (bỏ nhóm >80¢ hòa vốn)
 BASE_SLIP_CENTS = 2.0     # Trượt giá Maker tối đa cơ sở (2.0¢)
@@ -41,6 +37,10 @@ EVM_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 TEMP_RE = re.compile(r"(temperature|°\s*[cf]\b|\d+\s*(?:°c|°f))", re.IGNORECASE)
 DATE_MONTH_RE = re.compile(
     r"\bon\s+(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2})(?:,?\s*(\d{4}))?",
+    re.IGNORECASE,
+)
+EVENT_SLUG_DATE_RE = re.compile(
+    r"^(.+-on-(?:january|february|march|april|may|june|july|august|september|october|november|december)-\d{1,2}(?:-\d{4})?)(?:-.*)?$",
     re.IGNORECASE,
 )
 
@@ -153,7 +153,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/1.1"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/1.0"})
     return sess
 
 
@@ -260,7 +260,7 @@ def fetch_open_positions(wallet: str) -> list[dict]:
 
 
 def fetch_gamma_meta(cids: list[str], tids: list[str], cache: dict[str, dict]) -> dict[str, dict]:
-    """Lấy event_title, event_slug, endDate từ Gamma API theo lô (chỉ cho kèo đang sống)."""
+    """Lấy event_title, event_slug, endDate từ Gamma API theo lô."""
     sess = get_session()
     now_ts = time.time()
     need_cids: list[str] = []
@@ -285,7 +285,7 @@ def fetch_gamma_meta(cids: list[str], tids: list[str], cache: dict[str, dict]) -
             ev = evs[0] if (isinstance(evs, list) and evs and isinstance(evs[0], dict)) else {}
             cache[mcid] = {
                 "event_title": str(ev.get("title") or m.get("groupItemTitle") or "").strip(),
-                "event_slug": str(ev.get("slug") or m.get("slug") or "").strip(),
+                "event_slug": str(ev.get("slug") or "").strip(),
                 "end_date": m.get("endDate") or ev.get("endDate"),
                 "fetched_at": now_ts,
             }
@@ -391,6 +391,15 @@ def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
     return (f"{h}h{mins % 60:02d}p", diff / 3600.0) if h < 24 else (f"{h // 24}d {h % 24}h", diff / 3600.0)
 
 
+def normalize_weather_event_slug(slug: str) -> str:
+    """Cắt bỏ hậu tố mốc nhiệt độ (vd: -14c, -58-59f, -or-higher) nếu lỡ rơi vào market slug."""
+    s = slug.strip().strip("/")
+    if not s:
+        return ""
+    m = EVENT_SLUG_DATE_RE.match(s)
+    return m.group(1) if m else s
+
+
 # ======================== CORE SCANNER ENGINE ========================
 def scan_weather_signals(
     wallet: str,
@@ -400,21 +409,36 @@ def scan_weather_signals(
     min_resolve_hours: float,
     open_positions: list[dict],
 ) -> dict[str, Any]:
+    cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p in open_positions]
+    tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p in open_positions]
+    gamma_cache = fetch_gamma_meta(cids, tids, st.session_state["gamma_cache"])
     now_ts = datetime.now(timezone.utc).timestamp()
 
-    # Bước 0: Loại sạch xác vị thế 0¢/100¢ TRƯỚC khi gọi Gamma API để tăng tốc & dọn bảng
-    alive_raw: list[tuple[dict, float, float, float, float, bool]] = []
+    rows: list[dict] = []
     seen_keys: set[str] = set()
-    drop_dead = 0
+    cid_outcomes: dict[str, set[str]] = {}
 
     for p in open_positions:
         cid = str(p.get("condition_id") or p.get("conditionId") or "").strip()
         tid = str(p.get("token_id") or p.get("asset") or "").strip()
+        title = str(p.get("title") or p.get("question") or "").strip()
         outcome = str(p.get("outcome") or p.get("side") or "").strip()
         pos_key = f"{wallet[:10]}_{cid}_{tid}_{outcome}"
         if pos_key in seen_keys:
             continue
         seen_keys.add(pos_key)
+
+        meta = gamma_cache.get(cid, {})
+        ev_title = meta.get("event_title", "")
+        event_slug = str(
+            p.get("event_slug")
+            or p.get("eventSlug")
+            or meta.get("event_slug")
+            or ""
+        ).strip()
+        if not event_slug:
+            raw_market_slug = str(p.get("slug") or "").strip()
+            event_slug = normalize_weather_event_slug(raw_market_slug)
 
         avg_p = sf(p.get("avg_price") or p.get("avgPrice"))
         cur_p = sf(p.get("current_price") or p.get("curPrice"))
@@ -423,47 +447,18 @@ def scan_weather_signals(
         if cur_p <= 0 and cur_sz > 0 and cur_val > 0:
             cur_p = cur_val / cur_sz
 
-        if not (0.02 < cur_p < 0.98):
-            drop_dead += 1
-            continue
-
         hist_cost = sf(p.get("entry_cost_usdc") or p.get("initial_value") or p.get("initialValue"))
         live_cost = cur_sz * avg_p if (cur_sz > 0 and avg_p > 0) else 0.0
         cost = live_cost if live_cost > 0 else hist_cost
         is_partial = hist_cost > 0 and live_cost > 0 and live_cost < hist_cost * PARTIAL_EXIT_RATIO
-        alive_raw.append((p, avg_p, cur_p, cost, cur_val, is_partial))
 
-    cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p, *_ in alive_raw]
-    tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p, *_ in alive_raw]
-    gamma_cache = fetch_gamma_meta(cids, tids, st.session_state["gamma_cache"])
-
-    rows: list[dict] = []
-    cid_outcomes: dict[str, set[str]] = {}
-
-    for p, avg_p, cur_p, cost, cur_val, is_partial in alive_raw:
-        cid = str(p.get("condition_id") or p.get("conditionId") or "").strip()
-        tid = str(p.get("token_id") or p.get("asset") or "").strip()
-        title = str(p.get("title") or p.get("question") or "").strip()
-        outcome = str(p.get("outcome") or p.get("side") or "").strip()
-        pos_key = f"{wallet[:10]}_{cid}_{tid}_{outcome}"
-
-        meta = gamma_cache.get(cid, {})
-        ev_title = meta.get("event_title", "")
-        slug = str(p.get("slug") or p.get("event_slug") or meta.get("event_slug") or "").strip()
+        if cid and (cost >= HEDGE_MIN_USDC or cur_val >= 5.0):
+            cid_outcomes.setdefault(cid, set()).add(outcome)
 
         combined = f"{title} | {ev_title}"
         is_weather = bool(TEMP_RE.search(combined))
         end_ts = to_epoch(meta.get("end_date"))
         city, hours_left, countdown = CityTimeManager.get_resolve_info(combined, fallback_end_ts=end_ts)
-
-        # Kèo đã qua giờ Resolve địa phương -> ẩn chung nhóm xác/hết hạn
-        if hours_left is not None and hours_left <= 0:
-            drop_dead += 1
-            continue
-
-        if cid and (cost >= HEDGE_MIN_USDC or cur_val >= 5.0):
-            cid_outcomes.setdefault(cid, set()).add(outcome)
-
         ago_str, age_h = fmt_age(
             p.get("last_event_at") or p.get("updated_at") or p.get("created_at"), now_ts
         )
@@ -477,11 +472,12 @@ def scan_weather_signals(
                 "title": title,
                 "ev_title": ev_title,
                 "outcome": outcome,
-                "url": f"https://polymarket.com/event/{slug}" if slug else "https://polymarket.com",
+                "url": f"https://polymarket.com/event/{event_slug}" if event_slug else "https://polymarket.com",
                 "is_weather": is_weather,
                 "avg_p": avg_p,
                 "cur_p": cur_p,
                 "cost": cost,
+                "hist_cost": hist_cost,
                 "is_partial": is_partial,
                 "hours_left": hours_left,
                 "countdown": countdown,
@@ -491,12 +487,10 @@ def scan_weather_signals(
         )
 
     funnel = {
-        "total_open": len(seen_keys),
-        "drop_dead": drop_dead,   # Xác 0¢/100¢ hoặc Đã hết hạn (ẩn hẳn)
-        "alive": len(rows),       # Kèo thực sự đang sống
-        "drop_clean": 0,          # Sát giờ Resolve (<18h) / Hedge 2 đầu
-        "drop_scope": 0,          # Ngoài Weather hoặc cửa No
-        "drop_sizing": 0,         # Vốn ví nhỏ hoặc ngoài dải 45-80%
+        "total_open": len(rows),
+        "drop_clean": 0,   # Đã ngã ngũ / Sát giờ Resolve / Hedge
+        "drop_scope": 0,   # Không phải Weather hoặc cửa No
+        "drop_sizing": 0,  # Vốn ví gốc nhỏ hoặc giá ngoài 45-80%
     }
 
     passed: list[dict] = []
@@ -504,34 +498,35 @@ def scan_weather_signals(
 
     for r in rows:
         gate = ""
-        gate_rank = 9
         reason = ""
         is_hedged = bool(r["cid"]) and len(cid_outcomes.get(r["cid"], set())) >= 2
         raw_bet = r["cost"] * mult
         too_close = r["hours_left"] is not None and r["hours_left"] < min_resolve_hours
 
-        if too_close:
-            gate, gate_rank, reason = "Cửa 1: Sát giờ", 2, f"Sát giờ Resolve ({r['countdown']} < {min_resolve_hours:.0f}h)"
+        if not (0.02 < r["cur_p"] < 0.98):
+            gate, reason = "Cửa 1: Vệ sinh", f"Đã ngã ngũ ({r['cur_p'] * 100:.0f}¢)"
+            funnel["drop_clean"] += 1
+        elif too_close:
+            gate, reason = "Cửa 1: Vệ sinh", f"Sát giờ Resolve ({r['countdown']} < {min_resolve_hours:.0f}h)"
             funnel["drop_clean"] += 1
         elif is_hedged:
-            gate, gate_rank, reason = "Cửa 1: Hedge", 3, "Ví gốc Hedge 2 đầu"
+            gate, reason = "Cửa 1: Vệ sinh", "Ví gốc Hedge 2 đầu"
             funnel["drop_clean"] += 1
         elif not r["is_weather"]:
-            gate, gate_rank, reason = "Cửa 2: Phạm vi", 4, "Không phải kèo Weather nhiệt độ"
+            gate, reason = "Cửa 2: Phạm vi", "Không phải kèo Weather nhiệt độ"
             funnel["drop_scope"] += 1
         elif r["outcome"].lower() != "yes":
-            gate, gate_rank, reason = "Cửa 2: Phạm vi", 3, f"Chặn cửa {r['outcome']} (Chỉ theo Yes)"
+            gate, reason = "Cửa 2: Phạm vi", f"Chặn cửa {r['outcome']} (Chỉ theo Yes)"
             funnel["drop_scope"] += 1
         elif raw_bet < min_bet:
-            gate, gate_rank, reason = "Cửa 3: Vốn & Giá", 1, f"Vốn ví nhỏ (${r['cost']:,.1f} → ${raw_bet:.2f} < ${min_bet:.1f})"
+            gate, reason = "Cửa 3: Vốn & Giá", f"Vốn ví nhỏ (${r['cost']:,.1f} → ${raw_bet:.2f} < ${min_bet:.0f})"
             funnel["drop_sizing"] += 1
         elif r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB:
-            gate, gate_rank, reason = "Cửa 3: Vốn & Giá", 1, f"Ngoài dải 45–80% ({r['avg_p'] * 100:.1f}¢)"
+            gate, reason = "Cửa 3: Vốn & Giá", f"Ngoài dải 45–80% ({r['avg_p'] * 100:.1f}¢)"
             funnel["drop_sizing"] += 1
 
         if reason:
             r["gate"] = gate
-            r["gate_rank"] = gate_rank
             r["reason"] = reason
             skipped.append(r)
         else:
@@ -622,14 +617,10 @@ def scan_weather_signals(
 
         (slip_list if is_over_slip else valid_list).append(r)
 
-    skipped_df = pd.DataFrame(skipped)
-    if not skipped_df.empty:
-        skipped_df = skipped_df.sort_values(["gate_rank", "cost"], ascending=[True, False]).reset_index(drop=True)
-
     return {
         "valid": pd.DataFrame(valid_list),
         "slip": pd.DataFrame(slip_list),
-        "skipped": skipped_df,
+        "skipped": pd.DataFrame(skipped),
         "funnel": funnel,
     }
 
@@ -648,7 +639,7 @@ def apply_entered_state(df: pd.DataFrame, entered: dict[str, float], min_bet: fl
             if delta >= min_bet - 1e-6:
                 flags.append(False)
                 to_place.append(delta)
-                actions.append(f"➕ BƠM +${delta:.2f} (đã vào ${prev:.2f}) | {r['base_action']}")
+                actions.append(f"➕ BƠM +${delta:.2f} (đã vào ${prev:.0f}) | {r['base_action']}")
             else:
                 flags.append(True)
                 to_place.append(0.0)
@@ -686,14 +677,14 @@ with st.sidebar:
         "Hệ số nhân vốn",
         min_value=0.01,
         max_value=1.00,
-        value=DEFAULT_MULT,
+        value=0.10,
         step=0.01,
         format="%.2f",
-        help="0.05x = vào 5% vốn ví gốc ($50–$100 -> $2.5–$5.0)",
+        help="0.10x = vào 10% vốn ví gốc ($50–$100 -> $5–$10)",
     )
     c1, c2 = st.columns(2)
-    min_in = c1.number_input("Min ($)", min_value=1.0, value=DEFAULT_MIN_BET, step=0.5, format="%.1f")
-    cap_in = c2.number_input("Trần ($)", min_value=2.0, value=DEFAULT_MAX_CAP, step=0.5, format="%.1f")
+    min_in = c1.number_input("Min ($)", min_value=1.0, value=5.0, step=1.0)
+    cap_in = c2.number_input("Trần ($)", min_value=2.0, value=10.0, step=1.0)
     min_res_h = st.number_input(
         "Chặn sát giờ Resolve (h)",
         min_value=0.0,
@@ -711,10 +702,10 @@ with st.sidebar:
     st.markdown(
         f"""
 * **Loại kèo:** Chỉ **WEATHER_TEMP — Cửa Yes**
-* **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ **`${min_in:.1f} – ${cap_in:.1f}`**
+* **Vốn ví gốc:** `${min_whale:,.0f} – ${max_whale:,.0f}` ➔ **`${min_in:.0f} – ${cap_in:.0f}`**
 * **Dải giá mua:** `45% – 80%`
 * **Phí Taker Weather:** `1%` (`0.01 × p × (1 - p)`)
-* **Bảo vệ:** Tự ẩn xác `0¢/100¢` & hết hạn; chặn `< {min_res_h:.0f}h` Resolve, Hedge 2 đầu, trượt `> {BASE_SLIP_CENTS:.1f}¢` & kèo cũ `> {STALE_HOURS:.0f}h`
+* **Bảo vệ:** Chặn `< {min_res_h:.0f}h` trước Resolve, Hedge 2 đầu, trượt `> {BASE_SLIP_CENTS:.1f}¢` & kèo cũ `> {STALE_HOURS:.0f}h`
 """
     )
 
@@ -732,9 +723,9 @@ st.title("🌡️ Weather Copy-Trade Signal Scanner")
 
 with st.expander("📖 Xem nhanh cơ chế vận hành (Chỉ đọc)", expanded=False):
     g1, g2, g3, g4 = st.columns(4)
-    g1.markdown("**1. Dọn rác & Vệ sinh**\n- Tự ẩn xác `0¢/100¢` & kèo đã hết hạn\n- Bỏ kèo sát giờ Resolve địa phương\n- Bỏ kèo ví gốc Hedge 2 đầu")
+    g1.markdown("**1. Vệ sinh tín hiệu**\n- Bỏ kèo đã xong (≤2¢ / ≥98¢)\n- Bỏ kèo sát giờ Resolve địa phương\n- Bỏ kèo ví gốc Hedge 2 đầu")
     g2.markdown("**2. Phạm vi Weather**\n- Chỉ quét kèo nhiệt độ (`WEATHER_TEMP`)\n- Khóa cứng cửa **Yes** (bỏ cửa `No`)")
-    g3.markdown(f"**3. Lọc vốn & dải giá**\n- Ví gốc giữ ≥ `${min_whale:,.0f}` (tương ứng `${min_in:.1f}` ở `{mult_in:.2f}x`)\n- Giá ví gốc trong `45¢ – 80¢`\n- Trần `${cap_in:.1f}` / kèo")
+    g3.markdown("**3. Lọc vốn & dải giá**\n- Ví gốc giữ ≥ `$50` (tương ứng `$5` ở `0.10x`)\n- Giá ví gốc trong `45¢ – 80¢`\n- Trần `$10` / kèo")
     g4.markdown("**4. Soi sổ lệnh CLOB**\n- ⚡ MUA NGAY: Ask ≤ mức hòa vốn phí `1%`\n- 🎯 KÊ LIMIT: Kê chờ để tiết kiệm spread\n- 🟡 QUÁ TRƯỢT: Đẩy xuống bảng 2, cấm đu giá")
 
 b_col, t_col = st.columns([2, 3])
@@ -769,7 +760,7 @@ if res is not None:
     valid_df = apply_entered_state(res["valid"], entered_map, min_in)
     slip_df = apply_entered_state(res["slip"], entered_map, min_in)
     skipped_df = res["skipped"]
-    fn = res.get("funnel", {"total_open": 0, "drop_dead": 0, "alive": 0, "drop_clean": 0, "drop_scope": 0, "drop_sizing": 0})
+    fn = res.get("funnel", {"total_open": 0, "drop_clean": 0, "drop_scope": 0, "drop_sizing": 0})
 
     active_all = set(valid_df["pos_key"].tolist() if not valid_df.empty else []) | set(
         slip_df["pos_key"].tolist() if not slip_df.empty else []
@@ -783,11 +774,10 @@ if res is not None:
     m3.metric("🟡 Chờ Limit (quá trượt)", len(slip_df))
 
     st.caption(
-        f"**Phễu lọc kỳ này:** Tổng OPEN `{fn['total_open']}` *(ẩn `{fn['drop_dead']}` xác 0¢/Hết hạn)* ➔ "
-        f"**Đang sống `{fn['alive']}`** ➔ "
-        f"Sát giờ/Hedge `-{fn['drop_clean']}` ➔ "
-        f"Ngoài Weather / Cửa No `-{fn['drop_scope']}` ➔ "
-        f"Ngoài 45–80% / <Min `-{fn['drop_sizing']}` ➔ "
+        f"**Phễu lọc kỳ này:** Tổng OPEN `{fn['total_open']}` ➔ "
+        f"Loại Hết hạn/Sát giờ/Hedge `-{fn['drop_clean']}` ➔ "
+        f"Loại Ngoài Weather / Cửa No `-{fn['drop_scope']}` ➔ "
+        f"Loại Ngoài 45–80% / <Min `-{fn['drop_sizing']}` ➔ "
         f"**Đạt chuẩn `{len(valid_df) + len(slip_df)}`**"
     )
 
@@ -847,11 +837,8 @@ if res is not None:
         render_table(slip_df, "slip", "✅ Đã kê")
 
     if not skipped_df.empty:
-        with st.expander(
-            f"⚪ Xem chi tiết {len(skipped_df)} kèo ĐANG SỐNG bị lọc bỏ (đã ẩn {fn['drop_dead']} xác 0¢/Hết hạn)",
-            expanded=False,
-        ):
-            d_sk = skipped_df[["gate", "city", "title", "outcome", "cost", "avg_p", "countdown", "reason", "url"]].copy()
+        with st.expander(f"⚪ Xem chi tiết {len(skipped_df)} kèo đã bị lọc bỏ", expanded=False):
+            d_sk = skipped_df[["gate", "city", "title", "outcome", "cost", "avg_p", "countdown", "reason"]].copy()
             d_sk["avg_p"] = (d_sk["avg_p"] * 100.0).round(1)
             st.dataframe(
                 d_sk,
@@ -866,6 +853,5 @@ if res is not None:
                     "avg_p": st.column_config.NumberColumn("Giá mua", format="%.1f¢"),
                     "countdown": "Resolve",
                     "reason": "Lý do cụ thể",
-                    "url": st.column_config.LinkColumn("Link", display_text="Mở ↗"),
                 },
             )
