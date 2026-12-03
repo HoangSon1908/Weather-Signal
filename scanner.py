@@ -57,6 +57,10 @@ DATE_MONTH_RE = re.compile(
     r"\b(" + "|".join(MONTH_MAP.keys()) + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\b",
     re.IGNORECASE,
 )
+EVENT_SLUG_DATE_RE = re.compile(
+    r"^(.+-on-(?:" + "|".join(MONTH_MAP.keys()) + r")-\d{1,2}(?:-\d{4})?)(?:-.*)?$",
+    re.IGNORECASE,
+)
 
 
 # ======================== HELPERS & HTTP SESSION ========================
@@ -65,7 +69,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.0"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.1"})
     return sess
 
 
@@ -116,6 +120,30 @@ def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
         return f"{mins}p trước", diff / 3600.0
     h = mins // 60
     return (f"{h}h{mins % 60:02d}p", diff / 3600.0) if h < 24 else (f"{h // 24}d {h % 24}h", diff / 3600.0)
+
+
+def normalize_weather_event_slug(slug: str) -> str:
+    """Chỉ dùng để tách event_slug gốc khi Gamma/Data API không trả event_slug riêng."""
+    s = slug.strip().strip("/")
+    if not s:
+        return ""
+    m = EVENT_SLUG_DATE_RE.match(s)
+    return m.group(1) if m else s
+
+
+def build_polymarket_url(ev_slug: str, mkt_slug: str) -> str:
+    """Lắp link 2 tầng /event/{event_slug}/{market_slug} để mở thẳng đúng ô nhiệt độ."""
+    ev = ev_slug.strip().strip("/")
+    mkt = mkt_slug.strip().strip("/")
+    if not ev and mkt:
+        ev = normalize_weather_event_slug(mkt)
+    if ev and mkt and mkt != ev:
+        return f"https://polymarket.com/event/{ev}/{mkt}"
+    if ev:
+        return f"https://polymarket.com/event/{ev}"
+    if mkt:
+        return f"https://polymarket.com/event/{mkt}"
+    return "https://polymarket.com"
 
 
 # ======================== CITY TIME MANAGER ========================
@@ -313,43 +341,81 @@ def build_onchain_lookup(my_open_positions: list[dict]) -> dict[str, dict[str, f
     return lookup
 
 
-def fetch_gamma_meta(cids: list[str], cache: dict[str, dict]) -> dict[str, dict]:
-    """Kéo metadata (event_title, slug, groupItemTitle, endDate) từ Gamma API có cache 20 phút."""
+def fetch_gamma_meta(cids: list[str], tids: list[str], cache: dict[str, dict]) -> dict[str, dict]:
+    """Kéo metadata (event_title, event_slug, market_slug, bracket, end_date) từ Gamma API có fallback clob_token_ids."""
     now_ts = time.time()
-    need = list(dict.fromkeys(
-        c for c in cids if c and (c not in cache or now_ts - cache[c].get("_ts", 0) > GAMMA_CACHE_TTL)
-    ))
-    if not need:
+    need_cids: list[str] = []
+    cid_to_tid: dict[str, str] = {}
+
+    for cid, tid in zip(cids, tids):
+        if not cid or cid in cid_to_tid:
+            continue
+        meta = cache.get(cid)
+        if (
+            meta is None
+            or (now_ts - float(meta.get("_ts", 0))) > GAMMA_CACHE_TTL
+            or not meta.get("market_slug")
+        ):
+            need_cids.append(cid)
+            cid_to_tid[cid] = tid
+
+    if not need_cids:
         return cache
 
+    def _store(items: list[dict], found: set[str]) -> None:
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
+            if not cid:
+                continue
+            evs = m.get("events") or []
+            ev = evs[0] if (isinstance(evs, list) and evs and isinstance(evs[0], dict)) else {}
+            cache[cid] = {
+                "event_title": str(ev.get("title") or m.get("question") or "").strip(),
+                "event_slug": str(ev.get("slug") or "").strip(),
+                "market_slug": str(m.get("slug") or "").strip(),
+                "bracket": str(m.get("groupItemTitle") or "").strip(),
+                "end_date": m.get("endDate") or m.get("end_date_iso") or ev.get("endDate"),
+                "_ts": now_ts,
+            }
+            found.add(cid)
+
     sess = get_session()
-    for i in range(0, len(need), 40):
+    unresolved: list[str] = []
+
+    for i in range(0, len(need_cids), 30):
+        chunk = need_cids[i : i + 30]
+        found: set[str] = set()
         try:
             r = sess.get(
                 f"{GAMMA_API}/markets",
-                params={"condition_ids": ",".join(need[i : i + 40]), "limit": 100},
+                params={"condition_ids": chunk, "limit": 40},
                 timeout=12,
             )
-            if not r.ok:
-                continue
-            data = r.json()
-            markets = data if isinstance(data, list) else (data.get("data") or [])
-            for m in markets:
-                cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
-                if not cid:
-                    continue
-                ev = (m.get("events") or [{}])[0]
-                ev = ev if isinstance(ev, dict) else {}
-                cache[cid] = {
-                    "event_title": str(ev.get("title") or m.get("question") or "").strip(),
-                    "event_slug": str(ev.get("slug") or "").strip(),
-                    "market_slug": str(m.get("slug") or "").strip(),
-                    "bracket": str(m.get("groupItemTitle") or "").strip(),
-                    "end_date": m.get("endDate") or m.get("end_date_iso") or ev.get("endDate"),
-                    "_ts": now_ts,
-                }
+            if r.ok:
+                data = r.json()
+                _store(data if isinstance(data, list) else (data.get("data") or []), found)
         except Exception:
             pass
+        unresolved.extend(c for c in chunk if c not in found)
+
+    if unresolved:
+        t_fallback = [cid_to_tid[c] for c in unresolved if cid_to_tid.get(c)]
+        for i in range(0, len(t_fallback), 30):
+            chunk_t = t_fallback[i : i + 30]
+            try:
+                r = sess.get(
+                    f"{GAMMA_API}/markets",
+                    params={"clob_token_ids": chunk_t, "limit": 40},
+                    timeout=12,
+                )
+                if r.ok:
+                    data = r.json()
+                    _store(data if isinstance(data, list) else (data.get("data") or []), set())
+            except Exception:
+                pass
+
     return cache
 
 
@@ -382,7 +448,8 @@ def scan_weather_signals(
     open_positions: list[dict],
 ) -> dict[str, Any]:
     cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p in open_positions]
-    gamma_cache = fetch_gamma_meta(cids, st.session_state["gamma_cache"])
+    tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p in open_positions]
+    gamma_cache = fetch_gamma_meta(cids, tids, st.session_state["gamma_cache"])
     now_ts = time.time()
 
     rows: list[dict] = []
@@ -430,7 +497,10 @@ def scan_weather_signals(
             bm = BRACKET_RE.search(title)
             bracket = bm.group(1) if bm else "—"
 
-        slug = meta.get("event_slug") or str(p.get("event_slug") or p.get("slug") or meta.get("market_slug") or "").strip()
+        ev_slug = str(meta.get("event_slug") or p.get("event_slug") or p.get("eventSlug") or "").strip()
+        mkt_slug = str(meta.get("market_slug") or p.get("slug") or p.get("market_slug") or "").strip()
+        url = build_polymarket_url(ev_slug, mkt_slug)
+
         ago_str, age_h = fmt_age(p.get("last_event_at") or p.get("updated_at") or p.get("created_at"), now_ts)
 
         rows.append({
@@ -441,7 +511,7 @@ def scan_weather_signals(
             "bracket": bracket,
             "title": title,
             "outcome": outcome,
-            "url": f"https://polymarket.com/event/{slug}" if slug else "https://polymarket.com",
+            "url": url,
             "is_weather": bool(WEATHER_TEMP_RE.search(combined)),
             "avg_p": avg_p,
             "cur_p": cur_p,
