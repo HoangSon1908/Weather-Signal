@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 import requests
@@ -24,6 +25,7 @@ DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
 DEFAULT_MULT = 0.05        # 5% vốn ví gốc ($50–$100 -> $2.5–$5.0)
 DEFAULT_MIN_BET = 2.5      # Ngưỡng lọc ví gốc >= $50
 DEFAULT_MAX_CAP = 5.0      # Trần $5/kèo (tương ứng $100 ví gốc)
+TOPUP_MIN_BET = 1.0        # Ngưỡng tối thiểu để báo ➕ BƠM thêm vốn (sàn CLOB $1)
 
 MIN_PROB = 0.45            # Sàn 45%
 MAX_PROB = 0.80            # Trần 80%
@@ -69,7 +71,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.1"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.2"})
     return sess
 
 
@@ -146,10 +148,34 @@ def build_polymarket_url(ev_slug: str, mkt_slug: str) -> str:
     return "https://polymarket.com"
 
 
-# ======================== CITY TIME MANAGER ========================
+# ======================== CITY TIME MANAGER (AUTO DST) ========================
 class CityTimeManager:
-    """Quản lý múi giờ UTC và đếm ngược đến 23:59:59 giờ địa phương (Resolve)."""
+    """Quản lý múi giờ IANA (tự động DST) và đếm ngược đến 23:59:59 giờ địa phương (Resolve)."""
 
+    CITY_IANA_TZ: dict[str, str] = {
+        "Tokyo": "Asia/Tokyo", "Seoul": "Asia/Seoul", "Busan": "Asia/Seoul",
+        "Beijing": "Asia/Shanghai", "Chengdu": "Asia/Shanghai", "Chongqing": "Asia/Shanghai",
+        "Shanghai": "Asia/Shanghai", "Shenzhen": "Asia/Shanghai", "Guangzhou": "Asia/Shanghai",
+        "Wuhan": "Asia/Shanghai", "Qingdao": "Asia/Shanghai",
+        "Hong Kong": "Asia/Hong_Kong", "Taipei": "Asia/Taipei",
+        "Kuala Lumpur": "Asia/Kuala_Lumpur", "Singapore": "Asia/Singapore", "Manila": "Asia/Manila",
+        "Jakarta": "Asia/Jakarta", "Lucknow": "Asia/Kolkata", "Karachi": "Asia/Karachi",
+        "Jeddah": "Asia/Riyadh", "Tel Aviv": "Asia/Jerusalem",
+        "Moscow": "Europe/Moscow", "Istanbul": "Europe/Istanbul", "Ankara": "Europe/Istanbul",
+        "Helsinki": "Europe/Helsinki", "Warsaw": "Europe/Warsaw", "Munich": "Europe/Berlin",
+        "Amsterdam": "Europe/Amsterdam", "Paris": "Europe/Paris", "Milan": "Europe/Rome",
+        "Madrid": "Europe/Madrid", "London": "Europe/London",
+        "Cape Town": "Africa/Johannesburg", "Lagos": "Africa/Lagos",
+        "Toronto": "America/Toronto", "New York": "America/New_York", "Miami": "America/New_York",
+        "Atlanta": "America/New_York", "Chicago": "America/Chicago", "Dallas": "America/Chicago",
+        "Austin": "America/Chicago", "Houston": "America/Chicago",
+        "Mexico City": "America/Mexico_City", "Panama City": "America/Panama",
+        "Denver": "America/Denver", "Los Angeles": "America/Los_Angeles",
+        "San Francisco": "America/Los_Angeles", "Seattle": "America/Los_Angeles",
+        "Buenos Aires": "America/Argentina/Buenos_Aires", "São Paulo": "America/Sao_Paulo",
+        "Wellington": "Pacific/Auckland",
+    }
+    # Fallback dự phòng nếu máy Windows chưa cài gói tzdata
     CITY_UTC_OFFSET: dict[str, float] = {
         "Tokyo": 9, "Seoul": 9, "Busan": 9,
         "Beijing": 8, "Chengdu": 8, "Chongqing": 8, "Shanghai": 8,
@@ -173,12 +199,22 @@ class CityTimeManager:
     }
 
     @classmethod
+    def _get_tz(cls, city: str) -> timezone | ZoneInfo:
+        tz_name = cls.CITY_IANA_TZ.get(city)
+        if tz_name:
+            try:
+                return ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                pass
+        return timezone(timedelta(hours=cls.CITY_UTC_OFFSET.get(city, 0.0)))
+
+    @classmethod
     def extract_city(cls, text: str) -> str:
         low = text.lower()
         for alias, canonical in cls.CITY_ALIASES.items():
             if alias in low:
                 return canonical
-        for city in sorted(cls.CITY_UTC_OFFSET.keys(), key=len, reverse=True):
+        for city in sorted(cls.CITY_IANA_TZ.keys(), key=len, reverse=True):
             if city.lower() in low:
                 return city
         return ""
@@ -210,9 +246,9 @@ class CityTimeManager:
 
         secs: float | None = None
         if city and target_dt is not None:
-            city_now = (now_utc + timedelta(hours=cls.CITY_UTC_OFFSET[city])).replace(tzinfo=timezone.utc)
-            resolve_dt = datetime(target_dt.year, target_dt.month, target_dt.day, 23, 59, 59, tzinfo=timezone.utc)
-            secs = (resolve_dt - city_now).total_seconds()
+            tz = cls._get_tz(city)
+            resolve_dt = datetime(target_dt.year, target_dt.month, target_dt.day, 23, 59, 59, tzinfo=tz)
+            secs = (resolve_dt - now_utc.astimezone(tz)).total_seconds()
         elif fallback_end_ts is not None:
             secs = fallback_end_ts - now_utc.timestamp()
 
@@ -314,7 +350,7 @@ def fetch_open_positions(wallet: str) -> list[dict]:
         if not nxt or not pag.get("has_more", False) or nxt in seen_cursors or not batch:
             break
         seen_cursors.add(nxt)
-        params = {"user": w, "status": "OPEN", "cursor": nxt}
+        params = {"user": w, "status": "OPEN", "limit": 500, "cursor": nxt}
 
     return results
 
@@ -657,7 +693,7 @@ def apply_entered_state(
     df: pd.DataFrame,
     entered_manual: dict[str, dict[str, float]],
     onchain_map: dict[str, dict[str, float]],
-    min_bet: float,
+    topup_min: float = TOPUP_MIN_BET,
 ) -> pd.DataFrame:
     if df.empty:
         return df
@@ -672,7 +708,7 @@ def apply_entered_state(
             oc_cost, oc_p_c = float(oc["cost"]), float(oc["avg_p"]) * 100.0
             eff_prev = max(oc_cost, float(man["amount"]) if man else 0.0)
             delta = round(target - eff_prev, 2)
-            if delta >= min_bet - 1e-6:
+            if delta >= topup_min - 1e-6:
                 flags.append(False)
                 to_place.append(delta)
                 actions.append(f"➕ BƠM +${delta:.2f} (On-chain ${oc_cost:.2f} @ {oc_p_c:.1f}¢) | {r['base_action']}")
@@ -680,13 +716,13 @@ def apply_entered_state(
             else:
                 flags.append(True)
                 to_place.append(0.0)
-                fully_oc = oc_cost >= target - min_bet + 1e-6
+                fully_oc = oc_cost >= target - topup_min + 1e-6
                 actions.append(f"🔗 On-chain (${oc_cost:.2f} @ {oc_p_c:.1f}¢)" if fully_oc else f"🔗 On-chain ${oc_cost:.2f} + Tick tay")
                 oc_locks.append(fully_oc)
         elif man is not None:
             prev = float(man["amount"])
             delta = round(target - prev, 2)
-            if delta >= min_bet - 1e-6:
+            if delta >= topup_min - 1e-6:
                 flags.append(False)
                 to_place.append(delta)
                 actions.append(f"➕ BƠM +${delta:.2f} (đã tick ${prev:.2f}) | {r['base_action']}")
@@ -768,9 +804,9 @@ with st.sidebar:
     st.markdown(
         f"**🔒 Bộ lọc đang chạy**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
-        f"- **Vốn:** `${min_whale:,.0f}–${max_whale:,.0f}` ➔ **${min_in:.1f}–${cap_in:.1f}**\n"
+        f"- **Vốn:** `${min_whale:,.0f}–${max_whale:,.0f}` ➔ **${min_in:.1f}–${cap_in:.1f}** (bơm thêm từ `${TOPUP_MIN_BET:.1f}`)\n"
         f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
-        f"- **Chặn:** `<{min_res_h:.0f}h` Resolve, Hedge 2 đầu, trượt `>{BASE_SLIP_CENTS:.1f}¢`, kèo cũ `>{STALE_HOURS:.0f}h`"
+        f"- **Chặn:** `<{min_res_h:.0f}h` Resolve (auto DST), Hedge 2 đầu, trượt `>{BASE_SLIP_CENTS:.1f}¢`, kèo cũ `>{STALE_HOURS:.0f}h`"
     )
 
     if st.session_state["entered"]:
@@ -832,8 +868,8 @@ res = st.session_state["res"]
 if res is not None:
     entered_map = st.session_state["entered"]
     onchain_map = st.session_state["onchain_map"]
-    valid_df = apply_entered_state(res["valid"], entered_map, onchain_map, min_in)
-    slip_df = apply_entered_state(res["slip"], entered_map, onchain_map, min_in)
+    valid_df = apply_entered_state(res["valid"], entered_map, onchain_map, TOPUP_MIN_BET)
+    slip_df = apply_entered_state(res["slip"], entered_map, onchain_map, TOPUP_MIN_BET)
     sk_df, sk_entered_cnt = annotate_skipped_entered(res["skipped"], entered_map, onchain_map)
     fn = res["funnel"]
 
