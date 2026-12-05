@@ -553,9 +553,17 @@ def scan_weather_signals(
 
         hist_cost = sf(p.get("entry_cost_usdc") or p.get("initial_value") or p.get("initialValue"))
         live_cost = (cur_sz * avg_p) if (cur_sz > 0 and avg_p > 0) else 0.0
+        is_partial = hist_cost > 0 and live_cost > 0 and live_cost < hist_cost * PARTIAL_EXIT_RATIO
+
+        # [VÁ LỖI #3] Chuẩn hóa avg_p trước phí (.xx99 trên OPEN) về giá thực sau phí (hist_cost / cur_sz)
+        if (not is_partial) and cur_sz > 0.1 and hist_cost > 0.05 and 0.005 < avg_p < 0.985:
+            cand_p = hist_cost / cur_sz
+            if 0.0002 < (cand_p - avg_p) <= 0.025 and cand_p <= 0.9995:
+                avg_p = round(cand_p, 4)
+                live_cost = hist_cost
+
         cost = live_cost if live_cost > 0 else hist_cost
         whale_shares = cur_sz if cur_sz > 0 else ((cost / avg_p) if avg_p > 0 else 0.0)
-        is_partial = hist_cost > 0 and live_cost > 0 and live_cost < hist_cost * PARTIAL_EXIT_RATIO
 
         if cid and (cost >= HEDGE_MIN_USDC or cur_val >= HEDGE_MIN_USDC):
             cid_outcomes.setdefault(cid, set()).add(outcome.lower())
