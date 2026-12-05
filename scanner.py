@@ -31,6 +31,7 @@ CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limi
 MIN_PROB = 0.45                # Sàn 45%
 MAX_PROB = 0.80                # Trần 80%
 BASE_SLIP_CENTS = 2.0          # Trượt giá Maker tối đa cơ sở (2.0¢)
+DEEP_DROP_CENTS = 5.0          # Gắn nhãn cảnh báo 📉 Giảm sâu khi Ask tụt >= 5.0¢ so với ví gốc
 STALE_HOURS = 4.0              # Ví ngừng gom > 4h mà giá tăng -> chỉ kê Limit
 HEDGE_MIN_USDC = 10.0          # Bỏ qua dust < $10 khi phát hiện Hedge 2 đầu
 PARTIAL_EXIT_RATIO = 0.85
@@ -72,7 +73,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.3"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.4"})
     return sess
 
 
@@ -110,6 +111,18 @@ def calc_weather_taker_be(avg_p: float) -> float:
     if avg_p <= 0.0:
         return 0.01
     return max(0.01, min(50.5 - math.sqrt(max(0.0, 2550.25 - 100.0 * avg_p)), 0.99))
+
+
+def calc_anchored_target_bet(base_target_bet: float, avg_p: float, exec_p: float) -> float:
+    """
+    Cơ chế giảm chấn khi giá giảm (0 tham số, chống Adverse Selection):
+    - Giá tăng (exec_p >= avg_p): khóa trần USD = base_target_bet (bảo vệ vùng 75-80¢).
+    - Giá giảm (exec_p < avg_p): neo số Shares theo giá ví gốc (base_target_bet / avg_p),
+      tự động co nhỏ rủi ro USD = base_target_bet * (exec_p / avg_p).
+    """
+    if base_target_bet <= 0 or avg_p <= 0 or exec_p <= 0:
+        return round(max(0.0, base_target_bet), 2)
+    return round(base_target_bet * min(1.0, exec_p / avg_p), 2)
 
 
 def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
@@ -619,14 +632,15 @@ def scan_weather_signals(
             r["gate"], r["reason"] = gate, reason
             skipped.append(r)
         else:
-            r["target_bet"] = round(min(raw_bet, max_cap), 2)
+            r["base_target_bet"] = round(min(raw_bet, max_cap), 2)
             passed.append(r)
 
     books = fetch_clob_books([r["tid"] for r in passed])
     valid_list, slip_list = [], []
 
     for r in passed:
-        avg_p, target_bet = r["avg_p"], r["target_bet"]
+        avg_p = r["avg_p"]
+        base_target_bet = r["base_target_bet"]
         dyn_slip = min(BASE_SLIP_CENTS, max(0.5, round(10.0 * (1.0 - avg_p), 1)))
         max_maker_p = min(avg_p + dyn_slip / 100.0, 0.99)
         taker_be_p = calc_weather_taker_be(avg_p)
@@ -671,15 +685,21 @@ def scan_weather_signals(
 
         rec_lim_p = floor_tick(raw_lim, tick)
         rec_lim_c = round(rec_lim_p * 100.0, 1)
+
+        # Tính trước vốn cần khớp ở Ask (đã neo Shares nếu Ask < avg_p) để soi thanh khoản Taker
+        taker_bet_req = calc_anchored_target_bet(base_target_bet, avg_p, best_ask)
         is_taker_ok = (
             (not empty_ask)
             and (not is_stale_chase)
             and (best_ask <= taker_be_p + 1e-6)
-            and (taker_liq >= target_bet)
+            and (taker_liq >= taker_bet_req)
         )
 
-        # Giá tham chiếu để quy đổi Shares: Ask nếu Mua Ngay, ngược lại dùng giá Kê Limit
+        # Giá đặt thực tế & vốn mục tiêu sau giảm chấn neo Shares khi giá giảm
         exec_p = best_ask if is_taker_ok else rec_lim_p
+        target_bet = calc_anchored_target_bet(base_target_bet, avg_p, exec_p)
+        target_shares = round(target_bet / exec_p, 1) if exec_p > 0 else 0.0
+        is_deep_drop = (not empty_ask) and (slip_c <= -DEEP_DROP_CENTS)
 
         tags = []
         if empty_ask:
@@ -692,10 +712,15 @@ def scan_weather_signals(
             tags.append(f"⚡ MUA NGAY (≤{taker_be_p * 100:.1f}¢)")
         else:
             tags.append(f"🎯 KÊ LIMIT {rec_lim_c:.1f}¢")
+
+        if is_deep_drop:
+            tags.append(f"📉 Giảm sâu ({slip_c:+.1f}¢) • Neo {target_shares:.1f}sh")
         if r["is_partial"]:
             tags.append("⚠️ Ví đã xả bớt")
 
         r.update({
+            "target_bet": target_bet,
+            "target_shares": target_shares,
             "best_ask_c": round(best_ask * 100.0, 1),
             "avg_c": round(avg_p * 100.0, 1),
             "slip_c": slip_c,
@@ -742,6 +767,7 @@ def apply_entered_state(
 
     for _, r in out.iterrows():
         target = float(r["target_bet"])
+        target_sh = float(r.get("target_shares") or 0.0)
         exec_p = float(r.get("exec_p") or 0.0)
         is_taker_ok = bool(r.get("is_taker_ok", False))
         oc, man = _match_user_pos(r, entered_manual, onchain_map)
@@ -752,18 +778,30 @@ def apply_entered_state(
         locked = False
 
         if oc is not None:
-            oc_cost, oc_p_c = float(oc["cost"]), float(oc["avg_p"]) * 100.0
+            oc_cost = float(oc["cost"])
+            oc_size = float(oc.get("size") or 0.0)
+            oc_p_c = float(oc["avg_p"]) * 100.0
             eff_prev = max(oc_cost, float(man["amount"]) if man else 0.0)
-            delta = round(target - eff_prev, 2)
+
+            delta_usd = round(target - eff_prev, 2)
+            # Đối chiếu thêm theo Shares để không báo ➕ BƠM giả khi giá hồi sau lúc bắt đáy
+            if oc_size > 0 and target_sh > 0 and exec_p > 0:
+                delta_by_sh = round((target_sh - oc_size) * exec_p, 2)
+                delta = min(delta_usd, delta_by_sh)
+            else:
+                delta = delta_usd
+
             if delta >= topup_min - 1e-6:
                 bet_amt = delta
-                act_str = f"➕ BƠM +${delta:.2f} (On-chain ${oc_cost:.2f} @ {oc_p_c:.1f}¢) | {r['base_action']}"
+                act_str = f"➕ BƠM +${delta:.2f} (On-chain {oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢) | {r['base_action']}"
             else:
                 is_done = True
-                fully_oc = oc_cost >= target - topup_min + 1e-6
+                fully_oc_usd = oc_cost >= target - topup_min + 1e-6
+                fully_oc_sh = (oc_size > 0 and target_sh > 0 and exec_p > 0 and (target_sh - oc_size) * exec_p < topup_min - 1e-6)
+                fully_oc = fully_oc_usd or fully_oc_sh
                 locked = fully_oc
                 act_str = (
-                    f"🔗 On-chain (${oc_cost:.2f} @ {oc_p_c:.1f}¢)"
+                    f"🔗 On-chain ({oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢)"
                     if fully_oc
                     else f"🔗 On-chain ${oc_cost:.2f} + Tick tay"
                 )
@@ -866,9 +904,9 @@ with st.sidebar:
         f"**🔒 Bộ lọc đang chạy**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
         f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(chỉ Full-size, bỏ Half-size)*\n"
-        f"- **Đi tiền:** `{mult_in:.2f}x` vốn ví • **Trần cứng `${cap_in:.1f}`/kèo** *(bơm thêm từ `${TOPUP_MIN_BET:.1f}`)*\n"
+        f"- **Đi tiền:** `{mult_in:.2f}x` vốn ví • **Trần cứng `${cap_in:.1f}`** *(giá tăng khóa USD, giá giảm neo Shares theo ví gốc)*\n"
         f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
-        f"- **Chặn:** `<{min_res_h:.0f}h` Resolve (auto DST), Hedge 2 đầu, trượt `>{BASE_SLIP_CENTS:.1f}¢`, kèo cũ `>{STALE_HOURS:.0f}h`"
+        f"- **Chặn / Cảnh báo:** `<{min_res_h:.0f}h` Resolve (auto DST), Hedge 2 đầu, trượt `>{BASE_SLIP_CENTS:.1f}¢`, kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
 
     if st.session_state["entered"]:
