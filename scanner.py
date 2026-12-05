@@ -22,19 +22,20 @@ st.set_page_config(
 # ======================== FIXED STRATEGY CONSTANTS ========================
 DEFAULT_WALLET = "BeresBalu"
 DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
-DEFAULT_MULT = 0.05        # 5% vốn ví gốc ($50–$100 -> $2.5–$5.0)
-DEFAULT_MIN_BET = 2.5      # Ngưỡng lọc ví gốc >= $50
-DEFAULT_MAX_CAP = 5.0      # Trần $5/kèo (tương ứng $100 ví gốc)
-TOPUP_MIN_BET = 1.0        # Ngưỡng tối thiểu để báo ➕ BƠM thêm vốn (sàn CLOB $1)
+DEFAULT_MULT = 0.05            # 5% vốn ví gốc (Full-size 225sh -> chạm trần $5.0)
+DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), bỏ sạch Half-size (75sh)
+DEFAULT_MAX_CAP = 5.0          # Khóa trần lỗ tối đa $5.0/kèo (bảo vệ vùng 75-80¢)
+TOPUP_MIN_BET = 1.0            # Ngưỡng tối thiểu để báo ➕ BƠM thêm vốn (sàn CLOB $1)
+CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limit Polymarket
 
-MIN_PROB = 0.45            # Sàn 45%
-MAX_PROB = 0.80            # Trần 80%
-BASE_SLIP_CENTS = 2.0      # Trượt giá Maker tối đa cơ sở (2.0¢)
-STALE_HOURS = 4.0          # Ví ngừng gom > 4h mà giá tăng -> chỉ kê Limit
-HEDGE_MIN_USDC = 10.0      # Bỏ qua dust < $10 khi phát hiện Hedge 2 đầu
+MIN_PROB = 0.45                # Sàn 45%
+MAX_PROB = 0.80                # Trần 80%
+BASE_SLIP_CENTS = 2.0          # Trượt giá Maker tối đa cơ sở (2.0¢)
+STALE_HOURS = 4.0              # Ví ngừng gom > 4h mà giá tăng -> chỉ kê Limit
+HEDGE_MIN_USDC = 10.0          # Bỏ qua dust < $10 khi phát hiện Hedge 2 đầu
 PARTIAL_EXIT_RATIO = 0.85
-GAMMA_CACHE_TTL = 1200     # 20 phút
-STATE_TTL_DAYS = 7         # Tự dọn tick tay cũ quá 7 ngày
+GAMMA_CACHE_TTL = 1200         # 20 phút
+STATE_TTL_DAYS = 7             # Tự dọn tick tay cũ quá 7 ngày
 
 DATA_API = "https://data-api.polymarket.com"
 GAMMA_API = "https://gamma-api.polymarket.com"
@@ -71,13 +72,14 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.2"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.3"})
     return sess
 
 
 def sf(val: Any, default: float = 0.0) -> float:
     try:
-        return float(val) if val not in (None, "") else default
+        f = float(val) if val not in (None, "") else default
+        return default if (math.isnan(f) or math.isinf(f)) else f
     except (TypeError, ValueError):
         return default
 
@@ -278,7 +280,11 @@ def load_entered() -> dict[str, dict[str, float]]:
             return {}
         now_ts = time.time()
         norm = {
-            str(k): ({"amount": sf(v.get("amount")), "ts": sf(v.get("ts"), now_ts)} if isinstance(v, dict) else {"amount": sf(v), "ts": now_ts})
+            str(k): (
+                {"amount": sf(v.get("amount")), "ts": sf(v.get("ts"), now_ts)}
+                if isinstance(v, dict)
+                else {"amount": sf(v), "ts": now_ts}
+            )
             for k, v in raw.items()
         }
         return _prune_old_entries(norm)
@@ -478,22 +484,35 @@ def fetch_clob_books(token_ids: list[str]) -> dict[str, dict]:
 def scan_weather_signals(
     wallet: str,
     mult: float,
-    min_bet: float,
+    min_whale_shares: float,
     max_cap: float,
     min_res_h: float,
     open_positions: list[dict],
 ) -> dict[str, Any]:
-    cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p in open_positions]
-    tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p in open_positions]
+    # Lọc nhanh xác 0¢/100¢ trước khi gọi Gamma API để tiết kiệm request
+    alive_raw: list[dict] = []
+    drop_dead = 0
+    for p in open_positions:
+        cur_p = sf(p.get("current_price") or p.get("curPrice"))
+        cur_sz = sf(p.get("current_size") or p.get("size"))
+        cur_val = sf(p.get("current_value") or p.get("currentValue"))
+        if cur_p <= 0 and cur_sz > 0 and cur_val > 0:
+            cur_p = cur_val / cur_sz
+        if not (0.02 < cur_p < 0.98):
+            drop_dead += 1
+            continue
+        alive_raw.append(p)
+
+    cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p in alive_raw]
+    tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p in alive_raw]
     gamma_cache = fetch_gamma_meta(cids, tids, st.session_state["gamma_cache"])
     now_ts = time.time()
 
     rows: list[dict] = []
     seen_keys: set[str] = set()
     cid_outcomes: dict[str, set[str]] = {}
-    drop_dead = 0
 
-    for p in open_positions:
+    for p in alive_raw:
         cid = str(p.get("condition_id") or p.get("conditionId") or "").strip()
         tid = str(p.get("token_id") or p.get("asset") or "").strip()
         title = str(p.get("title") or p.get("question") or "").strip()
@@ -515,14 +534,14 @@ def scan_weather_signals(
         combined = f"{title} {ev_title}"
         city, hours_left, countdown = CityTimeManager.get_resolve_info(combined, to_epoch(meta.get("end_date")))
 
-        # Ẩn xác 0¢/100¢ hoặc đã hết hạn resolve
-        if not (0.02 < cur_p < 0.98) or (hours_left is not None and hours_left <= 0):
+        if hours_left is not None and hours_left <= 0:
             drop_dead += 1
             continue
 
         hist_cost = sf(p.get("entry_cost_usdc") or p.get("initial_value") or p.get("initialValue"))
         live_cost = (cur_sz * avg_p) if (cur_sz > 0 and avg_p > 0) else 0.0
         cost = live_cost if live_cost > 0 else hist_cost
+        whale_shares = cur_sz if cur_sz > 0 else ((cost / avg_p) if avg_p > 0 else 0.0)
         is_partial = hist_cost > 0 and live_cost > 0 and live_cost < hist_cost * PARTIAL_EXIT_RATIO
 
         if cid and (cost >= HEDGE_MIN_USDC or cur_val >= HEDGE_MIN_USDC):
@@ -552,6 +571,7 @@ def scan_weather_signals(
             "avg_p": avg_p,
             "cur_p": cur_p,
             "cost": cost,
+            "whale_shares": round(whale_shares, 1),
             "is_partial": is_partial,
             "hours_left": hours_left,
             "countdown": countdown,
@@ -586,11 +606,13 @@ def scan_weather_signals(
         elif r["outcome"].lower() != "yes":
             gate, reason = "Cửa 2: Phạm vi", f"Cửa {r['outcome']} (Chỉ đánh Yes)"
             funnel["drop_scope"] += 1
-        elif raw_bet < min_bet:
-            gate, reason = "Cửa 3: Vốn & Giá", f"Vốn nhỏ (${r['cost']:,.1f} → ${raw_bet:.2f} < ${min_bet:.1f})"
+        elif r["whale_shares"] < min_whale_shares:
+            tier_lbl = "Half-size" if r["whale_shares"] >= 60.0 else "Lô nhỏ"
+            gate = "Cửa 3: Shares & Giá"
+            reason = f"{tier_lbl} ({r['whale_shares']:,.1f} sh < {min_whale_shares:,.0f} sh)"
             funnel["drop_sizing"] += 1
         elif r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB:
-            gate, reason = "Cửa 3: Vốn & Giá", f"Ngoài dải 45–80% ({r['avg_p'] * 100:.1f}¢)"
+            gate, reason = "Cửa 3: Shares & Giá", f"Ngoài dải 45–80% ({r['avg_p'] * 100:.1f}¢)"
             funnel["drop_sizing"] += 1
 
         if reason:
@@ -614,10 +636,17 @@ def scan_weather_signals(
         tick = tick if (0.0 < tick <= 0.05) else 0.01
 
         asks = sorted(
-            [(sf(a.get("price")), sf(a.get("size"))) for a in (book.get("asks") or []) if sf(a.get("price")) > 0 and sf(a.get("size")) > 0],
+            [
+                (sf(a.get("price")), sf(a.get("size")))
+                for a in (book.get("asks") or [])
+                if sf(a.get("price")) > 0 and sf(a.get("size")) > 0
+            ],
             key=lambda x: x[0],
         )
-        best_bid = max((sf(b.get("price")) for b in (book.get("bids") or []) if sf(b.get("size")) > 0), default=0.0)
+        best_bid = max(
+            (sf(b.get("price")) for b in (book.get("bids") or []) if sf(b.get("size")) > 0),
+            default=0.0,
+        )
 
         if asks:
             best_ask = asks[0][0]
@@ -640,8 +669,17 @@ def scan_weather_signals(
             if not empty_ask:
                 raw_lim = min(raw_lim, best_ask - tick)
 
-        rec_lim_c = round(floor_tick(raw_lim, tick) * 100.0, 1)
-        is_taker_ok = (not empty_ask) and (not is_stale_chase) and (best_ask <= taker_be_p + 1e-6) and (taker_liq >= target_bet)
+        rec_lim_p = floor_tick(raw_lim, tick)
+        rec_lim_c = round(rec_lim_p * 100.0, 1)
+        is_taker_ok = (
+            (not empty_ask)
+            and (not is_stale_chase)
+            and (best_ask <= taker_be_p + 1e-6)
+            and (taker_liq >= target_bet)
+        )
+
+        # Giá tham chiếu để quy đổi Shares: Ask nếu Mua Ngay, ngược lại dùng giá Kê Limit
+        exec_p = best_ask if is_taker_ok else rec_lim_p
 
         tags = []
         if empty_ask:
@@ -662,6 +700,8 @@ def scan_weather_signals(
             "avg_c": round(avg_p * 100.0, 1),
             "slip_c": slip_c,
             "rec_lim_c": rec_lim_c,
+            "exec_p": exec_p,
+            "is_taker_ok": is_taker_ok,
             "base_action": " | ".join(tags),
         })
         (slip_list if is_over_slip else valid_list).append(r)
@@ -698,46 +738,63 @@ def apply_entered_state(
     if df.empty:
         return df
     out = df.copy()
-    flags, to_place, actions, oc_locks = [], [], [], []
+    flags, to_place, shares_place, actions, oc_locks = [], [], [], [], []
 
     for _, r in out.iterrows():
         target = float(r["target_bet"])
+        exec_p = float(r.get("exec_p") or 0.0)
+        is_taker_ok = bool(r.get("is_taker_ok", False))
         oc, man = _match_user_pos(r, entered_manual, onchain_map)
+
+        bet_amt = 0.0
+        act_str = ""
+        is_done = False
+        locked = False
 
         if oc is not None:
             oc_cost, oc_p_c = float(oc["cost"]), float(oc["avg_p"]) * 100.0
             eff_prev = max(oc_cost, float(man["amount"]) if man else 0.0)
             delta = round(target - eff_prev, 2)
             if delta >= topup_min - 1e-6:
-                flags.append(False)
-                to_place.append(delta)
-                actions.append(f"➕ BƠM +${delta:.2f} (On-chain ${oc_cost:.2f} @ {oc_p_c:.1f}¢) | {r['base_action']}")
-                oc_locks.append(False)
+                bet_amt = delta
+                act_str = f"➕ BƠM +${delta:.2f} (On-chain ${oc_cost:.2f} @ {oc_p_c:.1f}¢) | {r['base_action']}"
             else:
-                flags.append(True)
-                to_place.append(0.0)
+                is_done = True
                 fully_oc = oc_cost >= target - topup_min + 1e-6
-                actions.append(f"🔗 On-chain (${oc_cost:.2f} @ {oc_p_c:.1f}¢)" if fully_oc else f"🔗 On-chain ${oc_cost:.2f} + Tick tay")
-                oc_locks.append(fully_oc)
+                locked = fully_oc
+                act_str = (
+                    f"🔗 On-chain (${oc_cost:.2f} @ {oc_p_c:.1f}¢)"
+                    if fully_oc
+                    else f"🔗 On-chain ${oc_cost:.2f} + Tick tay"
+                )
         elif man is not None:
             prev = float(man["amount"])
             delta = round(target - prev, 2)
             if delta >= topup_min - 1e-6:
-                flags.append(False)
-                to_place.append(delta)
-                actions.append(f"➕ BƠM +${delta:.2f} (đã tick ${prev:.2f}) | {r['base_action']}")
+                bet_amt = delta
+                act_str = f"➕ BƠM +${delta:.2f} (đã tick ${prev:.2f}) | {r['base_action']}"
             else:
-                flags.append(True)
-                to_place.append(0.0)
-                actions.append(f"✅ Đã tick tay (${prev:.2f})")
-            oc_locks.append(False)
+                is_done = True
+                act_str = f"✅ Đã tick tay (${prev:.2f})"
         else:
-            flags.append(False)
-            to_place.append(target)
-            actions.append(r["base_action"])
-            oc_locks.append(False)
+            bet_amt = target
+            act_str = r["base_action"]
 
-    out["entered"], out["bet_now"], out["action"], out["oc_locked"] = flags, to_place, actions, oc_locks
+        sh_now = round(bet_amt / exec_p, 1) if (bet_amt > 0 and exec_p > 0) else 0.0
+        if (not is_done) and (not is_taker_ok) and (0 < sh_now < CLOB_MIN_LIMIT_SHARES):
+            act_str += f" | ⚠️ {sh_now:.1f}sh < 5sh Limit"
+
+        flags.append(is_done)
+        to_place.append(bet_amt)
+        shares_place.append(sh_now)
+        actions.append(act_str)
+        oc_locks.append(locked)
+
+    out["entered"] = flags
+    out["bet_now"] = to_place
+    out["shares_now"] = shares_place
+    out["action"] = actions
+    out["oc_locked"] = oc_locks
     return out.sort_values(["entered", "bet_now"], ascending=[True, False]).reset_index(drop=True)
 
 
@@ -764,7 +821,7 @@ def annotate_skipped_entered(
             labels.append("—")
     out["_has_entered"] = has_entered
     out["entered_status"] = labels
-    out = out.sort_values("_has_entered", ascending=False, kind="stable").reset_index(drop=True)
+    out = out.sort_values(["_has_entered", "whale_shares"], ascending=[False, False], kind="stable").reset_index(drop=True)
     return out, int(sum(has_entered))
 
 
@@ -793,18 +850,23 @@ with st.sidebar:
 
     mult_in = st.number_input("Hệ số nhân vốn", min_value=0.01, max_value=1.00, value=DEFAULT_MULT, step=0.01, format="%.2f")
     c1, c2 = st.columns(2)
-    min_in = c1.number_input("Min ($)", min_value=1.0, value=DEFAULT_MIN_BET, step=0.5, format="%.1f")
+    min_sh_in = c1.number_input(
+        "Min Shares ví",
+        min_value=10,
+        max_value=1000,
+        value=DEFAULT_MIN_WHALE_SHARES,
+        step=10,
+        help="Lọc cụm Full-size (>=120sh), loại sạch cụm Half-size (75sh) bất kể giá cao hay thấp.",
+    )
     cap_in = c2.number_input("Trần ($)", min_value=2.0, value=DEFAULT_MAX_CAP, step=0.5, format="%.1f")
     min_res_h = st.number_input("Chặn sát giờ Resolve (h)", min_value=0.0, max_value=36.0, value=18.0, step=2.0)
-
-    min_whale = min_in / mult_in if mult_in > 0 else 0
-    max_whale = cap_in / mult_in if mult_in > 0 else 0
 
     st.divider()
     st.markdown(
         f"**🔒 Bộ lọc đang chạy**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
-        f"- **Vốn:** `${min_whale:,.0f}–${max_whale:,.0f}` ➔ **${min_in:.1f}–${cap_in:.1f}** (bơm thêm từ `${TOPUP_MIN_BET:.1f}`)\n"
+        f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(chỉ Full-size, bỏ Half-size)*\n"
+        f"- **Đi tiền:** `{mult_in:.2f}x` vốn ví • **Trần cứng `${cap_in:.1f}`/kèo** *(bơm thêm từ `${TOPUP_MIN_BET:.1f}`)*\n"
         f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
         f"- **Chặn:** `<{min_res_h:.0f}h` Resolve (auto DST), Hedge 2 đầu, trượt `>{BASE_SLIP_CENTS:.1f}¢`, kèo cũ `>{STALE_HOURS:.0f}h`"
     )
@@ -841,7 +903,7 @@ if scan_clicked or st.session_state["res"] is None:
                     my_raw_open = f_mine.result() if f_mine is not None else []
 
                 st.session_state["res"] = scan_weather_signals(
-                    resolved_addr, mult_in, min_in, cap_in, min_res_h, raw_open
+                    resolved_addr, mult_in, float(min_sh_in), cap_in, min_res_h, raw_open
                 )
                 st.session_state["resolved_info"] = (resolved_addr, resolved_label)
                 st.session_state["last_scan"] = datetime.now(VN_TZ).strftime("%H:%M:%S • %d/%m/%Y")
@@ -885,14 +947,15 @@ if res is not None:
     st.caption(
         f"**Phễu:** Tổng OPEN `{fn['total_open']}` *(ẩn `{fn['drop_dead']}` xác/hết hạn)* ➔ "
         f"Đang sống `{fn['alive']}` ➔ Sát giờ/Hedge `-{fn['drop_clean']}` ➔ "
-        f"Ngoài Weather/No `-{fn['drop_scope']}` ➔ Ngoài 45–80%/<Min `-{fn['drop_sizing']}` ➔ "
+        f"Ngoài Weather/No `-{fn['drop_scope']}` ➔ Ngoài 45–80% / `<{min_sh_in}sh` `-{fn['drop_sizing']}` ➔ "
         f"**Đạt chuẩn `{len(valid_df) + len(slip_df)}`**"
     )
 
     def render_table(df_in: pd.DataFrame, key_prefix: str, chk_label: str) -> None:
         cols = [
-            "pos_key", "entered", "oc_locked", "city", "bracket", "bet_now", "action",
-            "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "cost", "countdown", "ago_str", "title", "url", "target_bet",
+            "pos_key", "entered", "oc_locked", "city", "bracket", "bet_now", "shares_now",
+            "action", "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "whale_shares", "cost",
+            "countdown", "ago_str", "title", "url", "target_bet",
         ]
         disp = df_in[cols].copy()
         edited = st.data_editor(
@@ -901,19 +964,22 @@ if res is not None:
             use_container_width=True,
             hide_index=True,
             column_order=[
-                "entered", "city", "bracket", "bet_now", "action",
-                "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "cost", "countdown", "ago_str", "title", "url",
+                "entered", "city", "bracket", "bet_now", "shares_now", "action",
+                "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "whale_shares", "cost",
+                "countdown", "ago_str", "title", "url",
             ],
             column_config={
                 "entered": st.column_config.CheckboxColumn(chk_label, default=False),
                 "city": st.column_config.TextColumn("Thành phố", width="small"),
                 "bracket": st.column_config.TextColumn("🌡️ Ô nhiệt độ", width="small"),
                 "bet_now": st.column_config.NumberColumn("Vào ($)", format="$%.2f"),
+                "shares_now": st.column_config.NumberColumn("Shares", format="%.1f sh"),
                 "action": st.column_config.TextColumn("Hướng dẫn", width="medium"),
                 "avg_c": st.column_config.NumberColumn("Ví gốc", format="%.1f¢"),
                 "best_ask_c": st.column_config.NumberColumn("Ask", format="%.1f¢"),
                 "slip_c": st.column_config.NumberColumn("Trượt", format="%+.1f¢"),
                 "rec_lim_c": st.column_config.NumberColumn("Kê Limit", format="%.1f¢"),
+                "whale_shares": st.column_config.NumberColumn("Shares ví", format="%,.1f"),
                 "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.1f"),
                 "countdown": st.column_config.TextColumn("Resolve", width="small"),
                 "ago_str": st.column_config.TextColumn("Gom gần nhất", width="small"),
@@ -960,7 +1026,7 @@ if res is not None:
             expanded=False,
         ):
             d_sk = sk_df[
-                ["entered_status", "gate", "city", "bracket", "title", "outcome", "cost", "avg_p", "countdown", "reason", "url"]
+                ["entered_status", "gate", "city", "bracket", "title", "outcome", "whale_shares", "cost", "avg_p", "countdown", "reason", "url"]
             ].copy()
             d_sk["avg_p"] = (d_sk["avg_p"] * 100.0).round(1)
             st.dataframe(
@@ -974,6 +1040,7 @@ if res is not None:
                     "bracket": "🌡️ Ô nhiệt độ",
                     "title": "Kèo",
                     "outcome": "Cửa",
+                    "whale_shares": st.column_config.NumberColumn("Shares ví", format="%,.1f"),
                     "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.1f"),
                     "avg_p": st.column_config.NumberColumn("Giá mua", format="%.1f¢"),
                     "countdown": "Resolve",
