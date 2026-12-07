@@ -1,6 +1,4 @@
-import json
 import math
-import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,12 +34,10 @@ STALE_HOURS = 4.0              # Ví ngừng gom > 4h mà giá tăng -> chỉ k�
 HEDGE_MIN_USDC = 10.0          # Bỏ qua dust < $10 khi phát hiện Hedge 2 đầu
 PARTIAL_EXIT_RATIO = 0.85
 GAMMA_CACHE_TTL = 1200         # 20 phút
-STATE_TTL_DAYS = 7             # Tự dọn tick tay cũ quá 7 ngày
 
 DATA_API = "https://data-api.polymarket.com"
 GAMMA_API = "https://gamma-api.polymarket.com"
 CLOB_API = "https://clob.polymarket.com"
-STATE_FILE = "weather_signal_state.json"
 VN_TZ = timezone(timedelta(hours=7))
 
 EVM_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
@@ -73,7 +69,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.5"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.6"})
     return sess
 
 
@@ -145,6 +141,15 @@ def fmt_boundary_cents(avg_p: float) -> str:
     if round(c, 1) in (round(MIN_PROB * 100.0, 1), round(MAX_PROB * 100.0, 1)):
         return f"{c:.2f}¢"
     return f"{c:.1f}¢"
+
+
+def fmt_onchain_label(oc: dict[str, float] | None) -> str:
+    if oc is None:
+        return "—"
+    oc_size = float(oc.get("size") or 0.0)
+    oc_cost = float(oc["cost"])
+    oc_p_c = float(oc["avg_p"]) * 100.0
+    return f"🔗 On-chain ({oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢)"
 
 
 def normalize_weather_event_slug(slug: str) -> str:
@@ -285,42 +290,6 @@ class CityTimeManager:
         return city or "Weather", secs / 3600.0, disp
 
 
-# ======================== STATE PERSISTENCE ========================
-def _prune_old_entries(entries: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
-    cutoff = time.time() - STATE_TTL_DAYS * 86400
-    return {k: v for k, v in entries.items() if sf(v.get("ts"), time.time()) >= cutoff}
-
-
-def load_entered() -> dict[str, dict[str, float]]:
-    if not os.path.exists(STATE_FILE):
-        return {}
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if not isinstance(raw, dict):
-            return {}
-        now_ts = time.time()
-        norm = {
-            str(k): (
-                {"amount": sf(v.get("amount")), "ts": sf(v.get("ts"), now_ts)}
-                if isinstance(v, dict)
-                else {"amount": sf(v), "ts": now_ts}
-            )
-            for k, v in raw.items()
-        }
-        return _prune_old_entries(norm)
-    except Exception:
-        return {}
-
-
-def save_entered(entered: dict[str, dict[str, float]]) -> None:
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(_prune_old_entries(entered), f, ensure_ascii=False, indent=2)
-    except Exception as exc:
-        st.toast(f"⚠️ Không thể ghi file trạng thái: {exc}")
-
-
 # ======================== POLYMARKET API FETCHERS ========================
 def is_alive_raw_position(p: dict, min_p: float = 0.02, max_p: float = 0.98) -> bool:
     """
@@ -342,7 +311,6 @@ def is_alive_raw_position(p: dict, min_p: float = 0.02, max_p: float = 0.98) -> 
     if not (min_p < cur_p < max_p):
         return False
 
-    # Lọc sớm kèo đã quá 23:59:59 giờ địa phương dựa trên title (không cần gọi Gamma)
     title = str(p.get("title") or p.get("question") or "").strip()
     if title:
         _, hrs_left, _ = CityTimeManager.get_resolve_info(title, to_epoch(p.get("end_date") or p.get("endDate")))
@@ -647,7 +615,6 @@ def scan_weather_signals(
         is_out_price = r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB
         p_lbl = fmt_boundary_cents(r["avg_p"])
 
-        # 1. Ngoài phạm vi chiến lược hoặc Hedge 2 đầu -> Bảng 5
         if is_hedged:
             r["category"] = "⚖️ Hedge 2 đầu"
             r["note"] = "Ví gốc đang giữ cả 2 đầu Yes/No"
@@ -664,7 +631,6 @@ def scan_weather_signals(
             other_list.append(r)
             continue
 
-        # 2. Tách riêng Half-Size / Lô nhỏ TRƯỚC cửa Sát giờ Resolve (tránh nhầm như Seattle 48-49°F)
         if r["whale_shares"] < min_whale_shares:
             r["tier"] = "🧩 Half-size" if r["whale_shares"] >= 60.0 else "🔹 Lô nhỏ"
             notes = []
@@ -678,7 +644,6 @@ def scan_weather_signals(
             half_size_list.append(r)
             continue
 
-        # 3. Tách riêng Full-Size Sát giờ Resolve (< min_res_h) để theo dõi riêng
         if is_near:
             notes = []
             if is_out_price:
@@ -691,7 +656,6 @@ def scan_weather_signals(
             near_resolve_list.append(r)
             continue
 
-        # 4. Full-Size đủ giờ nhưng ngoài dải giá 45-80% -> Bảng 5 (tiện Paper-track vùng 40-45¢)
         if is_out_price:
             r["category"] = "📏 Ngoài 45–80%"
             if 0.40 <= r["avg_p"] < MIN_PROB:
@@ -703,7 +667,6 @@ def scan_weather_signals(
             other_list.append(r)
             continue
 
-        # 5. Đạt chuẩn toàn bộ cửa lọc -> gọi CLOB soi sổ lệnh cho Bảng 1 & 2
         r["base_target_bet"] = round(min(r["cost"] * mult, max_cap), 2)
         passed.append(r)
 
@@ -810,51 +773,43 @@ def scan_weather_signals(
     }
 
 
-# ======================== MATCHING ON-CHAIN & MANUAL STATE ========================
-def _match_user_pos(
+# ======================== ON-CHAIN MATCHING (UNIFIED) ========================
+def _match_onchain(
     row: pd.Series,
-    entered_manual: dict[str, dict[str, float]],
     onchain_map: dict[str, dict[str, float]],
-) -> tuple[dict[str, float] | None, dict[str, float] | None]:
-    pk = str(row.get("pos_key") or "")
+) -> dict[str, float] | None:
     tid = str(row.get("tid") or "")
     cid = str(row.get("cid") or "")
     outcome = str(row.get("outcome") or "").lower()
-    oc = onchain_map.get(f"tid:{tid}") or onchain_map.get(f"co:{cid}:{outcome}")
-    man = entered_manual.get(pk)
-    return oc, man
+    return onchain_map.get(f"tid:{tid}") or onchain_map.get(f"co:{cid}:{outcome}")
 
 
-def apply_entered_state(
+def apply_onchain_action_state(
     df: pd.DataFrame,
-    entered_manual: dict[str, dict[str, float]],
     onchain_map: dict[str, dict[str, float]],
     topup_min: float = TOPUP_MIN_BET,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, int]:
+    """Đối chiếu thuần On-chain cho Bảng 1 & 2, đồng bộ hoàn toàn cột Trạng thái với Bảng 3–5."""
     if df.empty:
-        return df
+        return df, 0
     out = df.copy()
-    flags, to_place, shares_place, actions, oc_locks = [], [], [], [], []
+    is_done_flags, has_oc_flags, status_labels, to_place, shares_place, actions = [], [], [], [], [], []
 
     for _, r in out.iterrows():
         target = float(r["target_bet"])
         target_sh = float(r.get("target_shares") or 0.0)
         exec_p = float(r.get("exec_p") or 0.0)
         is_taker_ok = bool(r.get("is_taker_ok", False))
-        oc, man = _match_user_pos(r, entered_manual, onchain_map)
+        oc = _match_onchain(r, onchain_map)
 
         bet_amt = 0.0
         act_str = ""
         is_done = False
-        locked = False
 
         if oc is not None:
             oc_cost = float(oc["cost"])
             oc_size = float(oc.get("size") or 0.0)
-            oc_p_c = float(oc["avg_p"]) * 100.0
-            eff_prev = max(oc_cost, float(man["amount"]) if man else 0.0)
-
-            delta_usd = round(target - eff_prev, 2)
+            delta_usd = round(target - oc_cost, 2)
             # Đối chiếu thêm theo Shares để không báo ➕ BƠM giả khi giá hồi sau lúc bắt đáy
             if oc_size > 0 and target_sh > 0 and exec_p > 0:
                 delta_by_sh = round((target_sh - oc_size) * exec_p, 2)
@@ -864,27 +819,10 @@ def apply_entered_state(
 
             if delta >= topup_min - 1e-6:
                 bet_amt = delta
-                act_str = f"➕ BƠM +${delta:.2f} (On-chain {oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢) | {r['base_action']}"
+                act_str = f"➕ BƠM +${delta:.2f} | {r['base_action']}"
             else:
                 is_done = True
-                fully_oc_usd = oc_cost >= target - topup_min + 1e-6
-                fully_oc_sh = (oc_size > 0 and target_sh > 0 and exec_p > 0 and (target_sh - oc_size) * exec_p < topup_min - 1e-6)
-                fully_oc = fully_oc_usd or fully_oc_sh
-                locked = fully_oc
-                act_str = (
-                    f"🔗 On-chain ({oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢)"
-                    if fully_oc
-                    else f"🔗 On-chain ${oc_cost:.2f} + Tick tay"
-                )
-        elif man is not None:
-            prev = float(man["amount"])
-            delta = round(target - prev, 2)
-            if delta >= topup_min - 1e-6:
-                bet_amt = delta
-                act_str = f"➕ BƠM +${delta:.2f} (đã tick ${prev:.2f}) | {r['base_action']}"
-            else:
-                is_done = True
-                act_str = f"✅ Đã tick tay (${prev:.2f})"
+                act_str = "✅ Đủ vị thế"
         else:
             bet_amt = target
             act_str = r["base_action"]
@@ -893,62 +831,52 @@ def apply_entered_state(
         if (not is_done) and (not is_taker_ok) and (0 < sh_now < CLOB_MIN_LIMIT_SHARES):
             act_str += f" | ⚠️ {sh_now:.1f}sh < 5sh Limit"
 
-        flags.append(is_done)
+        is_done_flags.append(is_done)
+        has_oc_flags.append(oc is not None)
+        status_labels.append(fmt_onchain_label(oc))
         to_place.append(bet_amt)
         shares_place.append(sh_now)
         actions.append(act_str)
-        oc_locks.append(locked)
 
-    out["entered"] = flags
+    out["_is_done"] = is_done_flags
+    out["_has_oc"] = has_oc_flags
+    out["entered_status"] = status_labels
     out["bet_now"] = to_place
     out["shares_now"] = shares_place
     out["action"] = actions
-    out["oc_locked"] = oc_locks
-    return out.sort_values(["entered", "bet_now"], ascending=[True, False]).reset_index(drop=True)
+    out = out.sort_values(["_is_done", "bet_now"], ascending=[True, False], kind="stable").reset_index(drop=True)
+    return out, int(sum(has_oc_flags))
 
 
 def annotate_watch_table(
     df: pd.DataFrame,
-    entered_manual: dict[str, dict[str, float]],
     onchain_map: dict[str, dict[str, float]],
     sort_by: list[str],
     ascending: list[bool],
 ) -> tuple[pd.DataFrame, int]:
-    """Gắn trạng thái Đã vào (On-chain / Tick tay) cho các bảng theo dõi phụ và sắp xếp gọn đẹp."""
+    """Gắn trạng thái On-chain cho Bảng 3–5 và đẩy kèo đã vào lên đầu."""
     if df.empty:
         return df, 0
     out = df.copy()
-    has_entered, labels = [], []
+    has_oc, labels = [], []
     for _, r in out.iterrows():
-        oc, man = _match_user_pos(r, entered_manual, onchain_map)
-        if oc is not None:
-            oc_size = float(oc.get("size") or 0.0)
-            oc_cost = float(oc["cost"])
-            oc_p_c = float(oc["avg_p"]) * 100.0
-            has_entered.append(True)
-            labels.append(f"🔗 On-chain ({oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢)")
-        elif man is not None:
-            has_entered.append(True)
-            labels.append(f"✅ Tick tay (${float(man['amount']):.2f})")
-        else:
-            has_entered.append(False)
-            labels.append("—")
-    out["_has_entered"] = has_entered
+        oc = _match_onchain(r, onchain_map)
+        has_oc.append(oc is not None)
+        labels.append(fmt_onchain_label(oc))
+    out["_has_oc"] = has_oc
     out["entered_status"] = labels
     out = out.sort_values(
-        ["_has_entered", *sort_by],
+        ["_has_oc", *sort_by],
         ascending=[False, *ascending],
         na_position="last",
         kind="stable",
     ).reset_index(drop=True)
-    return out, int(sum(has_entered))
+    return out, int(sum(has_oc))
 
 
 # ======================== SESSION & SIDEBAR ========================
 if "state_loaded" not in st.session_state:
     st.session_state.update({
-        "entered": load_entered(),
-        "ver": 0,
         "res": None,
         "last_scan": None,
         "resolved_info": ("", ""),
@@ -964,7 +892,7 @@ with st.sidebar:
     my_wallet_in = st.text_input(
         "Ví của bạn (Tự khớp On-Chain)",
         value=DEFAULT_MY_WALLET,
-        help="Tự đối chiếu vị thế OPEN đang sống qua Data API v2. Bỏ trống nếu chỉ tick tay.",
+        help="Tự đối chiếu vị thế OPEN đang sống qua Polymarket Data API v2.",
     ).strip()
 
     mult_in = st.number_input("Hệ số nhân vốn", min_value=0.01, max_value=1.00, value=DEFAULT_MULT, step=0.01, format="%.2f")
@@ -989,14 +917,6 @@ with st.sidebar:
         f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
         f"- **Theo dõi riêng:** `<{min_res_h:.0f}h` Resolve (Bảng 3), trượt `>{BASE_SLIP_CENTS:.1f}¢` (Bảng 2), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
-
-    if st.session_state["entered"]:
-        st.divider()
-        if st.button(f"🧹 Xóa tick tay ({len(st.session_state['entered'])})", use_container_width=True):
-            st.session_state["entered"] = {}
-            st.session_state["ver"] += 1
-            save_entered({})
-            st.rerun()
 
 
 # ======================== MAIN DASHBOARD ========================
@@ -1037,8 +957,6 @@ if scan_clicked or st.session_state["res"] is None:
                 else:
                     st.session_state["onchain_map"] = {}
                     st.session_state["onchain_status"] = f"⚠️ {my_err}" if my_err else "Chưa bật đối chiếu ví cá nhân"
-
-                st.session_state["ver"] += 1
             except Exception as exc:
                 st.error(f"Lỗi kết nối API: {exc}")
 
@@ -1051,31 +969,31 @@ if st.session_state["last_scan"]:
 
 res = st.session_state["res"]
 if res is not None:
-    entered_map = st.session_state["entered"]
     onchain_map = st.session_state["onchain_map"]
 
-    valid_df = apply_entered_state(res["valid"], entered_map, onchain_map, TOPUP_MIN_BET)
-    slip_df = apply_entered_state(res["slip"], entered_map, onchain_map, TOPUP_MIN_BET)
-    near_df, near_entered_cnt = annotate_watch_table(
-        res["near_resolve"], entered_map, onchain_map, sort_by=["hours_left"], ascending=[True]
+    valid_df, valid_oc_cnt = apply_onchain_action_state(res["valid"], onchain_map, TOPUP_MIN_BET)
+    slip_df, slip_oc_cnt = apply_onchain_action_state(res["slip"], onchain_map, TOPUP_MIN_BET)
+    near_df, near_oc_cnt = annotate_watch_table(
+        res["near_resolve"], onchain_map, sort_by=["hours_left"], ascending=[True]
     )
-    half_df, half_entered_cnt = annotate_watch_table(
-        res["half_size"], entered_map, onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
+    half_df, half_oc_cnt = annotate_watch_table(
+        res["half_size"], onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
     )
-    other_df, other_entered_cnt = annotate_watch_table(
-        res["other"], entered_map, onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
+    other_df, other_oc_cnt = annotate_watch_table(
+        res["other"], onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
     )
 
-    need_cnt = int((~valid_df["entered"]).sum()) if not valid_df.empty else 0
-    need_usd = float(valid_df.loc[~valid_df["entered"], "bet_now"].sum()) if not valid_df.empty else 0.0
+    need_cnt = int((~valid_df["_is_done"]).sum()) if not valid_df.empty else 0
+    need_usd = float(valid_df.loc[~valid_df["_is_done"], "bet_now"].sum()) if not valid_df.empty else 0.0
+    need_slip_cnt = int((~slip_df["_is_done"]).sum()) if not slip_df.empty else 0
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("🟢 Cần vào ngay", f"{need_cnt} / {len(valid_df)}")
     m2.metric("💰 Vốn cần vào", f"${need_usd:.2f}")
-    m3.metric("🟡 Chờ Limit", len(slip_df))
+    m3.metric("🟡 Chờ Limit", f"{need_slip_cnt} / {len(slip_df)}")
     m4.metric(
         f"⏰ Sát giờ (<{min_res_h:.0f}h)",
-        f"{len(near_df)} (🔗 {near_entered_cnt})" if near_entered_cnt > 0 else f"{len(near_df)}",
+        f"{len(near_df)} (🔗 {near_oc_cnt})" if near_oc_cnt > 0 else f"{len(near_df)}",
     )
 
     st.caption(
@@ -1086,25 +1004,18 @@ if res is not None:
         f"⚪ Ngoài giá & Khác `{len(other_df)}`"
     )
 
-    def render_table(df_in: pd.DataFrame, key_prefix: str, chk_label: str) -> None:
+    def render_action_table(df_in: pd.DataFrame) -> None:
         cols = [
-            "pos_key", "entered", "oc_locked", "city", "bracket", "bet_now", "shares_now",
-            "action", "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "whale_shares", "cost",
-            "countdown", "ago_str", "title", "url", "target_bet",
+            "entered_status", "city", "bracket", "bet_now", "shares_now", "action",
+            "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "whale_shares", "cost",
+            "countdown", "ago_str", "title", "url",
         ]
-        disp = df_in[cols].copy()
-        edited = st.data_editor(
-            disp,
-            key=f"{key_prefix}_{st.session_state['ver']}",
+        st.dataframe(
+            df_in[cols],
             use_container_width=True,
             hide_index=True,
-            column_order=[
-                "entered", "city", "bracket", "bet_now", "shares_now", "action",
-                "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "whale_shares", "cost",
-                "countdown", "ago_str", "title", "url",
-            ],
             column_config={
-                "entered": st.column_config.CheckboxColumn(chk_label, default=False),
+                "entered_status": st.column_config.TextColumn("Trạng thái", width="medium"),
                 "city": st.column_config.TextColumn("Thành phố", width="small"),
                 "bracket": st.column_config.TextColumn("🌡️ Ô nhiệt độ", width="small"),
                 "bet_now": st.column_config.NumberColumn("Vào ($)", format="$%.2f"),
@@ -1121,28 +1032,7 @@ if res is not None:
                 "title": st.column_config.TextColumn("Kèo đầy đủ (Yes)", width="medium"),
                 "url": st.column_config.LinkColumn("Link", display_text="Mở ↗"),
             },
-            disabled=[c for c in cols if c != "entered"],
         )
-
-        new_chk = set(edited.loc[edited["entered"], "pos_key"])
-        old_chk = set(disp.loc[disp["entered"], "pos_key"])
-        if new_chk != old_chk:
-            t_map = dict(zip(disp["pos_key"], disp["target_bet"]))
-            lock_map = dict(zip(disp["pos_key"], disp["oc_locked"]))
-            now_ts = time.time()
-
-            for pk in new_chk - old_chk:
-                entered_map[pk] = {"amount": float(t_map.get(pk, 0.0)), "ts": now_ts}
-            for pk in old_chk - new_chk:
-                if lock_map.get(pk, False):
-                    st.toast("🔗 Kèo đã khớp on-chain nên tự giữ dấu tick.")
-                else:
-                    entered_map.pop(pk, None)
-
-            st.session_state["entered"] = entered_map
-            st.session_state["ver"] += 1
-            save_entered(entered_map)
-            st.rerun()
 
     def render_watch_table(
         df_in: pd.DataFrame,
@@ -1185,27 +1075,29 @@ if res is not None:
             column_config=col_cfg,
         )
 
-    st.subheader(f"🟢 1. Kèo Hợp Lệ Vào Ngay ({len(valid_df)})")
+    v_badge = f" • 🔗 {valid_oc_cnt} đã vào" if valid_oc_cnt > 0 else ""
+    st.subheader(f"🟢 1. Kèo Hợp Lệ Vào Ngay ({len(valid_df)}{v_badge})")
     if valid_df.empty:
         st.info("Chưa có kèo Weather nào đạt điều kiện.")
     else:
-        render_table(valid_df, "valid", "✅ Đã vào")
+        render_action_table(valid_df)
 
     if not slip_df.empty:
-        st.subheader(f"🟡 2. Quá Trượt Giá — Chỉ Kê Limit ({len(slip_df)})")
-        render_table(slip_df, "slip", "✅ Đã kê")
+        s_badge = f" • 🔗 {slip_oc_cnt} đã vào" if slip_oc_cnt > 0 else ""
+        st.subheader(f"🟡 2. Quá Trượt Giá — Chỉ Kê Limit ({len(slip_df)}{s_badge})")
+        render_action_table(slip_df)
 
     if not near_df.empty:
-        badge = f" • 🔗 {near_entered_cnt} đã vào" if near_entered_cnt > 0 else ""
-        st.subheader(f"⏰ 3. Sát Giờ Resolve (< {min_res_h:.0f}h) — Full-Size ({len(near_df)}{badge})")
+        n_badge = f" • 🔗 {near_oc_cnt} đã vào" if near_oc_cnt > 0 else ""
+        st.subheader(f"⏰ 3. Sát Giờ Resolve (< {min_res_h:.0f}h) — Full-Size ({len(near_df)}{n_badge})")
         render_watch_table(near_df)
 
     if not half_df.empty:
-        badge = f" • 🔗 {half_entered_cnt} đã vào" if half_entered_cnt > 0 else ""
-        st.subheader(f"🧩 4. Half-Size & Lô Nhỏ (< {min_sh_in:,.0f} shares) ({len(half_df)}{badge})")
+        h_badge = f" • 🔗 {half_oc_cnt} đã vào" if half_oc_cnt > 0 else ""
+        st.subheader(f"🧩 4. Half-Size & Lô Nhỏ (< {min_sh_in:,.0f} shares) ({len(half_df)}{h_badge})")
         render_watch_table(half_df, extra_col=("tier", "Phân loại"))
 
     if not other_df.empty:
-        badge = f" • 🔗 {other_entered_cnt} đã vào" if other_entered_cnt > 0 else ""
-        st.subheader(f"⚪ 5. Ngoài Dải Giá 45–80% & Khác ({len(other_df)}{badge})")
+        o_badge = f" • 🔗 {other_oc_cnt} đã vào" if other_oc_cnt > 0 else ""
+        st.subheader(f"⚪ 5. Ngoài Dải Giá 45–80% & Khác ({len(other_df)}{o_badge})")
         render_watch_table(other_df, extra_col=("category", "Nhóm lọc"), show_outcome=True)
