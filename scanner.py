@@ -23,12 +23,12 @@ st.set_page_config(
 DEFAULT_WALLET = "BeresBalu"
 DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
 DEFAULT_MULT = 0.05            # 5% vốn ví gốc (Full-size 225sh -> chạm trần $5.0)
-DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), bỏ sạch Half-size (75sh)
+DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ
 DEFAULT_MAX_CAP = 5.0          # Khóa trần lỗ tối đa $5.0/kèo (bảo vệ vùng 75-80¢)
 TOPUP_MIN_BET = 1.0            # Ngưỡng tối thiểu để báo ➕ BƠM thêm vốn (sàn CLOB $1)
 CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limit Polymarket
 
-MIN_PROB = 0.45                # Sàn 45%
+MIN_PROB = 0.45                # Sàn 45% (giữ bảo thủ; vùng 40-45% chỉ Paper-track ở Bảng 5)
 MAX_PROB = 0.80                # Trần 80%
 BASE_SLIP_CENTS = 2.0          # Trượt giá Maker tối đa cơ sở (2.0¢)
 DEEP_DROP_CENTS = 5.0          # Gắn nhãn cảnh báo 📉 Giảm sâu khi Ask tụt >= 5.0¢ so với ví gốc
@@ -73,7 +73,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.4"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.5"})
     return sess
 
 
@@ -137,6 +137,14 @@ def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
         return f"{mins}p trước", diff / 3600.0
     h = mins // 60
     return (f"{h}h{mins % 60:02d}p", diff / 3600.0) if h < 24 else (f"{h // 24}d {h % 24}h", diff / 3600.0)
+
+
+def fmt_boundary_cents(avg_p: float) -> str:
+    """Hiển thị 2 chữ số thập phân khi giá sát biên 45.0¢ / 80.0¢ để tránh mâu thuẫn hiển thị."""
+    c = avg_p * 100.0
+    if round(c, 1) in (round(MIN_PROB * 100.0, 1), round(MAX_PROB * 100.0, 1)):
+        return f"{c:.2f}¢"
+    return f"{c:.1f}¢"
 
 
 def normalize_weather_event_slug(slug: str) -> str:
@@ -314,6 +322,36 @@ def save_entered(entered: dict[str, dict[str, float]]) -> None:
 
 
 # ======================== POLYMARKET API FETCHERS ========================
+def is_alive_raw_position(p: dict, min_p: float = 0.02, max_p: float = 0.98) -> bool:
+    """
+    Loại bỏ xác vị thế (0¢/100¢, redeemable, hết hạn theo title) ngay khi nhận từ Data API v2
+    để không tốn request Gamma/CLOB và mặc định coi xác vị thế không tồn tại.
+    """
+    status_str = str(p.get("status") or "").strip().upper()
+    if status_str in ("CLOSED", "REDEEMED", "REDEEMABLE", "REDEEMABLE_LOST") or bool(p.get("redeemable")):
+        return False
+
+    cur_sz = sf(p.get("current_size") or p.get("size"))
+    if cur_sz <= 0.01:
+        return False
+
+    cur_p = sf(p.get("current_price") or p.get("curPrice"))
+    cur_val = sf(p.get("current_value") or p.get("currentValue"))
+    if cur_p <= 0 and cur_val > 0:
+        cur_p = cur_val / cur_sz
+    if not (min_p < cur_p < max_p):
+        return False
+
+    # Lọc sớm kèo đã quá 23:59:59 giờ địa phương dựa trên title (không cần gọi Gamma)
+    title = str(p.get("title") or p.get("question") or "").strip()
+    if title:
+        _, hrs_left, _ = CityTimeManager.get_resolve_info(title, to_epoch(p.get("end_date") or p.get("endDate")))
+        if hrs_left is not None and hrs_left <= 0:
+            return False
+
+    return True
+
+
 def resolve_wallet_input(raw_input: str) -> tuple[str, str, str]:
     """Chấp nhận 0x... hoặc @username / tên profile Polymarket."""
     s = raw_input.strip()
@@ -344,8 +382,13 @@ def resolve_wallet_input(raw_input: str) -> tuple[str, str, str]:
     return "", "", f"Không tìm thấy ví cho '{s}'. Hãy thử dán thẳng địa chỉ 0x..."
 
 
-def fetch_open_positions(wallet: str) -> list[dict]:
-    """Kéo vị thế OPEN theo chuẩn Polymarket Data API v2 (Cursor-only)."""
+def fetch_open_positions(
+    wallet: str,
+    alive_only: bool = True,
+    min_p: float = 0.02,
+    max_p: float = 0.98,
+) -> list[dict]:
+    """Kéo vị thế OPEN theo chuẩn Polymarket Data API v2 (Cursor-only) và lọc sạch xác ngay tại nguồn."""
     sess = get_session()
     w = wallet.lower().strip()
     params: dict[str, Any] = {"user": w, "status": "OPEN", "limit": 500}
@@ -360,10 +403,11 @@ def fetch_open_positions(wallet: str) -> list[dict]:
         resp.raise_for_status()
         payload = resp.json()
         if isinstance(payload, list):
-            results.extend(payload)
+            batch = payload
+            results.extend(p for p in batch if (not alive_only or is_alive_raw_position(p, min_p, max_p)))
             break
         batch = payload.get("data") or []
-        results.extend(batch)
+        results.extend(p for p in batch if (not alive_only or is_alive_raw_position(p, min_p, max_p)))
         pag = payload.get("pagination") or {}
         nxt = pag.get("next_cursor")
         if not nxt or not pag.get("has_more", False) or nxt in seen_cursors or not batch:
@@ -375,7 +419,7 @@ def fetch_open_positions(wallet: str) -> list[dict]:
 
 
 def build_onchain_lookup(my_open_positions: list[dict]) -> dict[str, dict[str, float]]:
-    """Bản đồ đối chiếu vị thế OPEN của ví cá nhân theo token_id & (cid, outcome)."""
+    """Bản đồ đối chiếu vị thế OPEN đang sống của ví cá nhân theo token_id & (cid, outcome)."""
     lookup: dict[str, dict[str, float]] = {}
     for p in my_open_positions:
         cid = str(p.get("condition_id") or p.get("conditionId") or "").strip()
@@ -502,19 +546,8 @@ def scan_weather_signals(
     min_res_h: float,
     open_positions: list[dict],
 ) -> dict[str, Any]:
-    # Lọc nhanh xác 0¢/100¢ trước khi gọi Gamma API để tiết kiệm request
-    alive_raw: list[dict] = []
-    drop_dead = 0
-    for p in open_positions:
-        cur_p = sf(p.get("current_price") or p.get("curPrice"))
-        cur_sz = sf(p.get("current_size") or p.get("size"))
-        cur_val = sf(p.get("current_value") or p.get("currentValue"))
-        if cur_p <= 0 and cur_sz > 0 and cur_val > 0:
-            cur_p = cur_val / cur_sz
-        if not (0.02 < cur_p < 0.98):
-            drop_dead += 1
-            continue
-        alive_raw.append(p)
+    # Lớp bảo vệ kép trước khi gọi Gamma API
+    alive_raw = [p for p in open_positions if is_alive_raw_position(p)]
 
     cids = [str(p.get("condition_id") or p.get("conditionId") or "").strip() for p in alive_raw]
     tids = [str(p.get("token_id") or p.get("asset") or "").strip() for p in alive_raw]
@@ -548,14 +581,13 @@ def scan_weather_signals(
         city, hours_left, countdown = CityTimeManager.get_resolve_info(combined, to_epoch(meta.get("end_date")))
 
         if hours_left is not None and hours_left <= 0:
-            drop_dead += 1
             continue
 
         hist_cost = sf(p.get("entry_cost_usdc") or p.get("initial_value") or p.get("initialValue"))
         live_cost = (cur_sz * avg_p) if (cur_sz > 0 and avg_p > 0) else 0.0
         is_partial = hist_cost > 0 and live_cost > 0 and live_cost < hist_cost * PARTIAL_EXIT_RATIO
 
-        # [VÁ LỖI #3] Chuẩn hóa avg_p trước phí (.xx99 trên OPEN) về giá thực sau phí (hist_cost / cur_sz)
+        # Chuẩn hóa avg_p trước phí (.xx99 trên OPEN) về giá thực sau phí (hist_cost / cur_sz)
         if (not is_partial) and cur_sz > 0.1 and hist_cost > 0.05 and 0.005 < avg_p < 0.985:
             cand_p = hist_cost / cur_sz
             if 0.0002 < (cand_p - avg_p) <= 0.025 and cand_p <= 0.9995:
@@ -591,6 +623,9 @@ def scan_weather_signals(
             "is_weather": bool(WEATHER_TEMP_RE.search(combined)),
             "avg_p": avg_p,
             "cur_p": cur_p,
+            "avg_c": round(avg_p * 100.0, 1),
+            "cur_c": round(cur_p * 100.0, 1),
+            "diff_c": round((cur_p - avg_p) * 100.0, 1),
             "cost": cost,
             "whale_shares": round(whale_shares, 1),
             "is_partial": is_partial,
@@ -600,48 +635,77 @@ def scan_weather_signals(
             "age_h": age_h,
         })
 
-    funnel = {
-        "total_open": len(rows) + drop_dead,
-        "drop_dead": drop_dead,
-        "alive": len(rows),
-        "drop_clean": 0,
-        "drop_scope": 0,
-        "drop_sizing": 0,
-    }
-    passed, skipped = [], []
+    # Phân luồng theo đúng bản chất chiến lược: Phạm vi/Hedge -> Size -> Sát giờ Resolve -> Dải giá
+    passed: list[dict] = []
+    near_resolve_list: list[dict] = []
+    half_size_list: list[dict] = []
+    other_list: list[dict] = []
 
     for r in rows:
         is_hedged = bool(r["cid"]) and len(cid_outcomes.get(r["cid"], set())) >= 2
-        raw_bet = r["cost"] * mult
-        gate, reason = "", ""
+        is_near = r["hours_left"] is not None and r["hours_left"] < min_res_h
+        is_out_price = r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB
+        p_lbl = fmt_boundary_cents(r["avg_p"])
 
-        if r["hours_left"] is not None and r["hours_left"] < min_res_h:
-            gate, reason = "Cửa 1: Sát giờ", f"Sát giờ Resolve ({r['countdown']} < {min_res_h:.0f}h)"
-            funnel["drop_clean"] += 1
-        elif is_hedged:
-            gate, reason = "Cửa 1: Hedge", "Ví gốc Hedge 2 đầu"
-            funnel["drop_clean"] += 1
-        elif not r["is_weather"]:
-            gate, reason = "Cửa 2: Phạm vi", "Ngoài WEATHER_TEMP"
-            funnel["drop_scope"] += 1
-        elif r["outcome"].lower() != "yes":
-            gate, reason = "Cửa 2: Phạm vi", f"Cửa {r['outcome']} (Chỉ đánh Yes)"
-            funnel["drop_scope"] += 1
-        elif r["whale_shares"] < min_whale_shares:
-            tier_lbl = "Half-size" if r["whale_shares"] >= 60.0 else "Lô nhỏ"
-            gate = "Cửa 3: Shares & Giá"
-            reason = f"{tier_lbl} ({r['whale_shares']:,.1f} sh < {min_whale_shares:,.0f} sh)"
-            funnel["drop_sizing"] += 1
-        elif r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB:
-            gate, reason = "Cửa 3: Shares & Giá", f"Ngoài dải 45–80% ({r['avg_p'] * 100:.1f}¢)"
-            funnel["drop_sizing"] += 1
+        # 1. Ngoài phạm vi chiến lược hoặc Hedge 2 đầu -> Bảng 5
+        if is_hedged:
+            r["category"] = "⚖️ Hedge 2 đầu"
+            r["note"] = "Ví gốc đang giữ cả 2 đầu Yes/No"
+            other_list.append(r)
+            continue
+        if not r["is_weather"]:
+            r["category"] = "🌐 Ngoài Weather"
+            r["note"] = "Không thuộc kèo WEATHER_TEMP"
+            other_list.append(r)
+            continue
+        if r["outcome"].lower() != "yes":
+            r["category"] = f"🔀 Cửa {r['outcome']}"
+            r["note"] = "Chiến lược chỉ đánh cửa Yes"
+            other_list.append(r)
+            continue
 
-        if reason:
-            r["gate"], r["reason"] = gate, reason
-            skipped.append(r)
-        else:
-            r["base_target_bet"] = round(min(raw_bet, max_cap), 2)
-            passed.append(r)
+        # 2. Tách riêng Half-Size / Lô nhỏ TRƯỚC cửa Sát giờ Resolve (tránh nhầm như Seattle 48-49°F)
+        if r["whale_shares"] < min_whale_shares:
+            r["tier"] = "🧩 Half-size" if r["whale_shares"] >= 60.0 else "🔹 Lô nhỏ"
+            notes = []
+            if is_near:
+                notes.append(f"⏰ Sát giờ (<{min_res_h:.0f}h)")
+            if is_out_price:
+                notes.append(f"Ngoài 45–80% ({p_lbl})")
+            if r["is_partial"]:
+                notes.append("⚠️ Ví xả bớt")
+            r["note"] = " • ".join(notes) if notes else "Đủ giờ & dải giá"
+            half_size_list.append(r)
+            continue
+
+        # 3. Tách riêng Full-Size Sát giờ Resolve (< min_res_h) để theo dõi riêng
+        if is_near:
+            notes = []
+            if is_out_price:
+                notes.append(f"Ngoài 45–80% ({p_lbl})")
+            else:
+                notes.append("Đạt chuẩn Full-size")
+            if r["is_partial"]:
+                notes.append("⚠️ Ví xả bớt")
+            r["note"] = " • ".join(notes)
+            near_resolve_list.append(r)
+            continue
+
+        # 4. Full-Size đủ giờ nhưng ngoài dải giá 45-80% -> Bảng 5 (tiện Paper-track vùng 40-45¢)
+        if is_out_price:
+            r["category"] = "📏 Ngoài 45–80%"
+            if 0.40 <= r["avg_p"] < MIN_PROB:
+                r["note"] = f"Dưới sàn 45% ({p_lbl}) • Paper-track 40–45¢"
+            elif r["avg_p"] < 0.40:
+                r["note"] = f"Dưới sàn 45% ({p_lbl})"
+            else:
+                r["note"] = f"Trên trần 80% ({p_lbl})"
+            other_list.append(r)
+            continue
+
+        # 5. Đạt chuẩn toàn bộ cửa lọc -> gọi CLOB soi sổ lệnh cho Bảng 1 & 2
+        r["base_target_bet"] = round(min(r["cost"] * mult, max_cap), 2)
+        passed.append(r)
 
     books = fetch_clob_books([r["tid"] for r in passed])
     valid_list, slip_list = [], []
@@ -694,7 +758,6 @@ def scan_weather_signals(
         rec_lim_p = floor_tick(raw_lim, tick)
         rec_lim_c = round(rec_lim_p * 100.0, 1)
 
-        # Tính trước vốn cần khớp ở Ask (đã neo Shares nếu Ask < avg_p) để soi thanh khoản Taker
         taker_bet_req = calc_anchored_target_bet(base_target_bet, avg_p, best_ask)
         is_taker_ok = (
             (not empty_ask)
@@ -703,7 +766,6 @@ def scan_weather_signals(
             and (taker_liq >= taker_bet_req)
         )
 
-        # Giá đặt thực tế & vốn mục tiêu sau giảm chấn neo Shares khi giá giảm
         exec_p = best_ask if is_taker_ok else rec_lim_p
         target_bet = calc_anchored_target_bet(base_target_bet, avg_p, exec_p)
         target_shares = round(target_bet / exec_p, 1) if exec_p > 0 else 0.0
@@ -730,7 +792,6 @@ def scan_weather_signals(
             "target_bet": target_bet,
             "target_shares": target_shares,
             "best_ask_c": round(best_ask * 100.0, 1),
-            "avg_c": round(avg_p * 100.0, 1),
             "slip_c": slip_c,
             "rec_lim_c": rec_lim_c,
             "exec_p": exec_p,
@@ -742,8 +803,10 @@ def scan_weather_signals(
     return {
         "valid": pd.DataFrame(valid_list),
         "slip": pd.DataFrame(slip_list),
-        "skipped": pd.DataFrame(skipped),
-        "funnel": funnel,
+        "near_resolve": pd.DataFrame(near_resolve_list),
+        "half_size": pd.DataFrame(half_size_list),
+        "other": pd.DataFrame(other_list),
+        "alive_count": len(rows),
     }
 
 
@@ -844,12 +907,14 @@ def apply_entered_state(
     return out.sort_values(["entered", "bet_now"], ascending=[True, False]).reset_index(drop=True)
 
 
-def annotate_skipped_entered(
+def annotate_watch_table(
     df: pd.DataFrame,
     entered_manual: dict[str, dict[str, float]],
     onchain_map: dict[str, dict[str, float]],
+    sort_by: list[str],
+    ascending: list[bool],
 ) -> tuple[pd.DataFrame, int]:
-    """Gắn trạng thái Đã vào (On-chain / Tick tay) cho bảng bị lọc bỏ và đẩy kèo đã vào lên đầu."""
+    """Gắn trạng thái Đã vào (On-chain / Tick tay) cho các bảng theo dõi phụ và sắp xếp gọn đẹp."""
     if df.empty:
         return df, 0
     out = df.copy()
@@ -857,8 +922,11 @@ def annotate_skipped_entered(
     for _, r in out.iterrows():
         oc, man = _match_user_pos(r, entered_manual, onchain_map)
         if oc is not None:
+            oc_size = float(oc.get("size") or 0.0)
+            oc_cost = float(oc["cost"])
+            oc_p_c = float(oc["avg_p"]) * 100.0
             has_entered.append(True)
-            labels.append(f"🔗 On-chain (${float(oc['cost']):.2f} @ {float(oc['avg_p']) * 100:.1f}¢)")
+            labels.append(f"🔗 On-chain ({oc_size:.1f}sh / ${oc_cost:.2f} @ {oc_p_c:.1f}¢)")
         elif man is not None:
             has_entered.append(True)
             labels.append(f"✅ Tick tay (${float(man['amount']):.2f})")
@@ -867,7 +935,12 @@ def annotate_skipped_entered(
             labels.append("—")
     out["_has_entered"] = has_entered
     out["entered_status"] = labels
-    out = out.sort_values(["_has_entered", "whale_shares"], ascending=[False, False], kind="stable").reset_index(drop=True)
+    out = out.sort_values(
+        ["_has_entered", *sort_by],
+        ascending=[False, *ascending],
+        na_position="last",
+        kind="stable",
+    ).reset_index(drop=True)
     return out, int(sum(has_entered))
 
 
@@ -891,7 +964,7 @@ with st.sidebar:
     my_wallet_in = st.text_input(
         "Ví của bạn (Tự khớp On-Chain)",
         value=DEFAULT_MY_WALLET,
-        help="Tự đối chiếu vị thế OPEN qua Data API v2. Bỏ trống nếu chỉ tick tay.",
+        help="Tự đối chiếu vị thế OPEN đang sống qua Data API v2. Bỏ trống nếu chỉ tick tay.",
     ).strip()
 
     mult_in = st.number_input("Hệ số nhân vốn", min_value=0.01, max_value=1.00, value=DEFAULT_MULT, step=0.01, format="%.2f")
@@ -902,7 +975,7 @@ with st.sidebar:
         max_value=1000,
         value=DEFAULT_MIN_WHALE_SHARES,
         step=10,
-        help="Lọc cụm Full-size (>=120sh), loại sạch cụm Half-size (75sh) bất kể giá cao hay thấp.",
+        help="Lọc cụm Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ sang Bảng 4.",
     )
     cap_in = c2.number_input("Trần ($)", min_value=2.0, value=DEFAULT_MAX_CAP, step=0.5, format="%.1f")
     min_res_h = st.number_input("Chặn sát giờ Resolve (h)", min_value=0.0, max_value=36.0, value=18.0, step=2.0)
@@ -911,10 +984,10 @@ with st.sidebar:
     st.markdown(
         f"**🔒 Bộ lọc đang chạy**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
-        f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(chỉ Full-size, bỏ Half-size)*\n"
+        f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(Half-size/Lô nhỏ tách Bảng 4)*\n"
         f"- **Đi tiền:** `{mult_in:.2f}x` vốn ví • **Trần cứng `${cap_in:.1f}`** *(giá tăng khóa USD, giá giảm neo Shares theo ví gốc)*\n"
         f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
-        f"- **Chặn / Cảnh báo:** `<{min_res_h:.0f}h` Resolve (auto DST), Hedge 2 đầu, trượt `>{BASE_SLIP_CENTS:.1f}¢`, kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
+        f"- **Theo dõi riêng:** `<{min_res_h:.0f}h` Resolve (Bảng 3), trượt `>{BASE_SLIP_CENTS:.1f}¢` (Bảng 2), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
 
     if st.session_state["entered"]:
@@ -943,8 +1016,12 @@ if scan_clicked or st.session_state["res"] is None:
         with st.spinner(f"Đang quét {resolved_label} & đối chiếu ví cá nhân..."):
             try:
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    f_whale = pool.submit(fetch_open_positions, resolved_addr)
-                    f_mine = pool.submit(fetch_open_positions, my_addr) if my_addr else None
+                    f_whale = pool.submit(fetch_open_positions, resolved_addr, True, 0.02, 0.98)
+                    f_mine = (
+                        pool.submit(fetch_open_positions, my_addr, True, 0.005, 0.995)
+                        if my_addr
+                        else None
+                    )
                     raw_open = f_whale.result()
                     my_raw_open = f_mine.result() if f_mine is not None else []
 
@@ -956,7 +1033,7 @@ if scan_clicked or st.session_state["res"] is None:
 
                 if my_addr:
                     st.session_state["onchain_map"] = build_onchain_lookup(my_raw_open)
-                    st.session_state["onchain_status"] = f"🔗 On-chain: {len(my_raw_open)} OPEN ({my_addr[:6]}...{my_addr[-4:]})"
+                    st.session_state["onchain_status"] = f"🔗 On-chain: {len(my_raw_open)} kèo sống ({my_addr[:6]}...{my_addr[-4:]})"
                 else:
                     st.session_state["onchain_map"] = {}
                     st.session_state["onchain_status"] = f"⚠️ {my_err}" if my_err else "Chưa bật đối chiếu ví cá nhân"
@@ -976,10 +1053,18 @@ res = st.session_state["res"]
 if res is not None:
     entered_map = st.session_state["entered"]
     onchain_map = st.session_state["onchain_map"]
+
     valid_df = apply_entered_state(res["valid"], entered_map, onchain_map, TOPUP_MIN_BET)
     slip_df = apply_entered_state(res["slip"], entered_map, onchain_map, TOPUP_MIN_BET)
-    sk_df, sk_entered_cnt = annotate_skipped_entered(res["skipped"], entered_map, onchain_map)
-    fn = res["funnel"]
+    near_df, near_entered_cnt = annotate_watch_table(
+        res["near_resolve"], entered_map, onchain_map, sort_by=["hours_left"], ascending=[True]
+    )
+    half_df, half_entered_cnt = annotate_watch_table(
+        res["half_size"], entered_map, onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
+    )
+    other_df, other_entered_cnt = annotate_watch_table(
+        res["other"], entered_map, onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
+    )
 
     need_cnt = int((~valid_df["entered"]).sum()) if not valid_df.empty else 0
     need_usd = float(valid_df.loc[~valid_df["entered"], "bet_now"].sum()) if not valid_df.empty else 0.0
@@ -988,13 +1073,17 @@ if res is not None:
     m1.metric("🟢 Cần vào ngay", f"{need_cnt} / {len(valid_df)}")
     m2.metric("💰 Vốn cần vào", f"${need_usd:.2f}")
     m3.metric("🟡 Chờ Limit", len(slip_df))
-    m4.metric("🔔 Đã vào (Bị lọc)", sk_entered_cnt)
+    m4.metric(
+        f"⏰ Sát giờ (<{min_res_h:.0f}h)",
+        f"{len(near_df)} (🔗 {near_entered_cnt})" if near_entered_cnt > 0 else f"{len(near_df)}",
+    )
 
     st.caption(
-        f"**Phễu:** Tổng OPEN `{fn['total_open']}` *(ẩn `{fn['drop_dead']}` xác/hết hạn)* ➔ "
-        f"Đang sống `{fn['alive']}` ➔ Sát giờ/Hedge `-{fn['drop_clean']}` ➔ "
-        f"Ngoài Weather/No `-{fn['drop_scope']}` ➔ Ngoài 45–80% / `<{min_sh_in}sh` `-{fn['drop_sizing']}` ➔ "
-        f"**Đạt chuẩn `{len(valid_df) + len(slip_df)}`**"
+        f"**Phễu kèo đang sống ({res['alive_count']}):** "
+        f"🟢🟡 Đạt chuẩn **{len(valid_df) + len(slip_df)}** • "
+        f"⏰ Sát giờ `{len(near_df)}` • "
+        f"🧩 Half/Lô nhỏ `{len(half_df)}` • "
+        f"⚪ Ngoài giá & Khác `{len(other_df)}`"
     )
 
     def render_table(df_in: pd.DataFrame, key_prefix: str, chk_label: str) -> None:
@@ -1055,6 +1144,47 @@ if res is not None:
             save_entered(entered_map)
             st.rerun()
 
+    def render_watch_table(
+        df_in: pd.DataFrame,
+        extra_col: tuple[str, str] | None = None,
+        show_outcome: bool = False,
+    ) -> None:
+        cols = ["entered_status", "city", "bracket"]
+        if extra_col is not None:
+            cols.append(extra_col[0])
+        if show_outcome:
+            cols.append("outcome")
+        cols.extend([
+            "avg_c", "cur_c", "diff_c", "whale_shares", "cost",
+            "countdown", "ago_str", "note", "title", "url",
+        ])
+
+        col_cfg: dict[str, Any] = {
+            "entered_status": st.column_config.TextColumn("Trạng thái", width="medium"),
+            "city": st.column_config.TextColumn("Thành phố", width="small"),
+            "bracket": st.column_config.TextColumn("🌡️ Ô nhiệt độ", width="small"),
+            "outcome": st.column_config.TextColumn("Cửa", width="small"),
+            "avg_c": st.column_config.NumberColumn("Ví gốc", format="%.1f¢"),
+            "cur_c": st.column_config.NumberColumn("Hiện tại", format="%.1f¢"),
+            "diff_c": st.column_config.NumberColumn("Biến động", format="%+.1f¢"),
+            "whale_shares": st.column_config.NumberColumn("Shares ví", format="%,.1f"),
+            "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.1f"),
+            "countdown": st.column_config.TextColumn("Resolve", width="small"),
+            "ago_str": st.column_config.TextColumn("Gom gần nhất", width="small"),
+            "note": st.column_config.TextColumn("Ghi chú", width="medium"),
+            "title": st.column_config.TextColumn("Kèo đầy đủ" if show_outcome else "Kèo đầy đủ (Yes)", width="medium"),
+            "url": st.column_config.LinkColumn("Link", display_text="Mở ↗"),
+        }
+        if extra_col is not None:
+            col_cfg[extra_col[0]] = st.column_config.TextColumn(extra_col[1], width="small")
+
+        st.dataframe(
+            df_in[cols],
+            use_container_width=True,
+            hide_index=True,
+            column_config=col_cfg,
+        )
+
     st.subheader(f"🟢 1. Kèo Hợp Lệ Vào Ngay ({len(valid_df)})")
     if valid_df.empty:
         st.info("Chưa có kèo Weather nào đạt điều kiện.")
@@ -1065,32 +1195,17 @@ if res is not None:
         st.subheader(f"🟡 2. Quá Trượt Giá — Chỉ Kê Limit ({len(slip_df)})")
         render_table(slip_df, "slip", "✅ Đã kê")
 
-    if not sk_df.empty:
-        badge = f" • 🔔 {sk_entered_cnt} kèo ĐÃ VÀO" if sk_entered_cnt > 0 else ""
-        with st.expander(
-            f"⚪ {len(sk_df)} kèo ĐANG SỐNG bị lọc bỏ{badge} (đã ẩn {fn['drop_dead']} xác/hết hạn)",
-            expanded=False,
-        ):
-            d_sk = sk_df[
-                ["entered_status", "gate", "city", "bracket", "title", "outcome", "whale_shares", "cost", "avg_p", "countdown", "reason", "url"]
-            ].copy()
-            d_sk["avg_p"] = (d_sk["avg_p"] * 100.0).round(1)
-            st.dataframe(
-                d_sk,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "entered_status": st.column_config.TextColumn("✅ Đã vào", width="medium"),
-                    "gate": "Cửa lọc chặn",
-                    "city": "Thành phố",
-                    "bracket": "🌡️ Ô nhiệt độ",
-                    "title": "Kèo",
-                    "outcome": "Cửa",
-                    "whale_shares": st.column_config.NumberColumn("Shares ví", format="%,.1f"),
-                    "cost": st.column_config.NumberColumn("Vốn ví", format="$%,.1f"),
-                    "avg_p": st.column_config.NumberColumn("Giá mua", format="%.1f¢"),
-                    "countdown": "Resolve",
-                    "reason": "Lý do cụ thể",
-                    "url": st.column_config.LinkColumn("Link", display_text="Mở ↗"),
-                },
-            )
+    if not near_df.empty:
+        badge = f" • 🔗 {near_entered_cnt} đã vào" if near_entered_cnt > 0 else ""
+        st.subheader(f"⏰ 3. Sát Giờ Resolve (< {min_res_h:.0f}h) — Full-Size ({len(near_df)}{badge})")
+        render_watch_table(near_df)
+
+    if not half_df.empty:
+        badge = f" • 🔗 {half_entered_cnt} đã vào" if half_entered_cnt > 0 else ""
+        st.subheader(f"🧩 4. Half-Size & Lô Nhỏ (< {min_sh_in:,.0f} shares) ({len(half_df)}{badge})")
+        render_watch_table(half_df, extra_col=("tier", "Phân loại"))
+
+    if not other_df.empty:
+        badge = f" • 🔗 {other_entered_cnt} đã vào" if other_entered_cnt > 0 else ""
+        st.subheader(f"⚪ 5. Ngoài Dải Giá 45–80% & Khác ({len(other_df)}{badge})")
+        render_watch_table(other_df, extra_col=("category", "Nhóm lọc"), show_outcome=True)
