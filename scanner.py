@@ -20,11 +20,15 @@ st.set_page_config(
 # ======================== FIXED STRATEGY CONSTANTS ========================
 DEFAULT_WALLET = "BeresBalu"
 DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
-DEFAULT_MULT = 0.05            # 5% vốn ví gốc (Full-size 225sh -> chạm trần $5.0)
+DEFAULT_FIXED_SHARES = 12.0    # Thuần Fixed Shares cho quỹ $1,200 (~24% vốn đệm ~$290, ~$6.8/kèo TB)
 DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ
-DEFAULT_MAX_CAP = 5.0          # Khóa trần lỗ tối đa $5.0/kèo (bảo vệ vùng 75-80¢)
-TOPUP_MIN_BET = 1.0            # Ngưỡng tối thiểu để báo ➕ BƠM thêm vốn (sàn CLOB $1)
+DEFAULT_MAX_CAP = 0.0          # Trần cứng USD/kèo (0 = tắt để giữ nguyên động cơ lãi 60–70¢)
+TOPUP_MIN_BET = 1.0            # Ngưỡng USD tối thiểu để báo ➕ BƠM (sàn CLOB $1)
+TOPUP_MIN_SHARES = 0.5         # Ngưỡng chênh Shares tối thiểu để tránh báo ➕ BƠM lặt vặt
 CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limit Polymarket
+
+BUFFER_PER_SHARE_USD = 24.0    # Vốn đệm an toàn ~PeakLock(22 kèo) + P99 90d MDD (~1/4 Shrunk-Kelly)
+KILLSWITCH_PER_SHARE_USD = 7.0 # Ngưỡng Kill-Switch ~30d Bootstrap P95 MDD
 
 MIN_PROB = 0.45                # Sàn 45% (giữ bảo thủ; vùng 40-45% chỉ Paper-track ở Bảng 5)
 MAX_PROB = 0.80                # Trần 80%
@@ -69,7 +73,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.6"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.7"})
     return sess
 
 
@@ -109,16 +113,22 @@ def calc_weather_taker_be(avg_p: float) -> float:
     return max(0.01, min(50.5 - math.sqrt(max(0.0, 2550.25 - 100.0 * avg_p)), 0.99))
 
 
-def calc_anchored_target_bet(base_target_bet: float, avg_p: float, exec_p: float) -> float:
+def calc_fixed_share_order(fixed_shares: float, exec_p: float, max_cap: float = 0.0) -> tuple[float, float]:
     """
-    Cơ chế giảm chấn khi giá giảm (0 tham số, chống Adverse Selection):
-    - Giá tăng (exec_p >= avg_p): khóa trần USD = base_target_bet (bảo vệ vùng 75-80¢).
-    - Giá giảm (exec_p < avg_p): neo số Shares theo giá ví gốc (base_target_bet / avg_p),
-      tự động co nhỏ rủi ro USD = base_target_bet * (exec_p / avg_p).
+    Tính (target_shares, target_bet) theo cơ chế Fixed Shares:
+    - Giá giảm (exec_p < avg_p): giữ nguyên fixed_shares -> tự động co nhỏ USD rủi ro (chống Adverse Selection).
+    - Giá tăng / vùng 60-70¢: giữ nguyên fixed_shares để không tự cắt biên lãi; chỉ cắt nếu bật max_cap > 0.
     """
-    if base_target_bet <= 0 or avg_p <= 0 or exec_p <= 0:
-        return round(max(0.0, base_target_bet), 2)
-    return round(base_target_bet * min(1.0, exec_p / avg_p), 2)
+    if fixed_shares <= 0 or exec_p <= 0:
+        return 0.0, 0.0
+    raw_cost = fixed_shares * exec_p
+    if max_cap > 0 and raw_cost > max_cap:
+        target_bet = round(max_cap, 2)
+        target_shares = round(target_bet / exec_p, 1)
+    else:
+        target_shares = round(fixed_shares, 1)
+        target_bet = round(target_shares * exec_p, 2)
+    return target_shares, target_bet
 
 
 def fmt_age(raw_ts: Any, now_ts: float) -> tuple[str, float | None]:
@@ -203,7 +213,6 @@ class CityTimeManager:
         "Buenos Aires": "America/Argentina/Buenos_Aires", "São Paulo": "America/Sao_Paulo",
         "Wellington": "Pacific/Auckland",
     }
-    # Fallback dự phòng nếu máy Windows chưa cài gói tzdata
     CITY_UTC_OFFSET: dict[str, float] = {
         "Tokyo": 9, "Seoul": 9, "Busan": 9,
         "Beijing": 8, "Chengdu": 8, "Chongqing": 8, "Shanghai": 8,
@@ -377,8 +386,9 @@ def fetch_open_positions(
         batch = payload.get("data") or []
         results.extend(p for p in batch if (not alive_only or is_alive_raw_position(p, min_p, max_p)))
         pag = payload.get("pagination") or {}
-        nxt = pag.get("next_cursor")
-        if not nxt or not pag.get("has_more", False) or nxt in seen_cursors or not batch:
+        nxt = pag.get("next_cursor") or payload.get("next_cursor")
+        has_more = pag.get("has_more", True) if pag else bool(nxt)
+        if not nxt or nxt == "LTE=" or not has_more or nxt in seen_cursors or not batch:
             break
         seen_cursors.add(nxt)
         params = {"user": w, "status": "OPEN", "limit": 500, "cursor": nxt}
@@ -403,7 +413,7 @@ def build_onchain_lookup(my_open_positions: list[dict]) -> dict[str, dict[str, f
 
         info = {"cost": round(cost, 2), "avg_p": avg_p, "size": cur_sz}
         for key in (f"tid:{tid}" if tid else "", f"co:{cid}:{outcome}" if (cid and outcome) else ""):
-            if key and (key not in lookup or info["cost"] > lookup[key]["cost"]):
+            if key and (key not in lookup or info["size"] > lookup[key]["size"]):
                 lookup[key] = info
     return lookup
 
@@ -508,7 +518,7 @@ def fetch_clob_books(token_ids: list[str]) -> dict[str, dict]:
 # ======================== CORE SCANNER ENGINE ========================
 def scan_weather_signals(
     wallet: str,
-    mult: float,
+    fixed_shares: float,
     min_whale_shares: float,
     max_cap: float,
     min_res_h: float,
@@ -667,7 +677,6 @@ def scan_weather_signals(
             other_list.append(r)
             continue
 
-        r["base_target_bet"] = round(min(r["cost"] * mult, max_cap), 2)
         passed.append(r)
 
     books = fetch_clob_books([r["tid"] for r in passed])
@@ -675,7 +684,6 @@ def scan_weather_signals(
 
     for r in passed:
         avg_p = r["avg_p"]
-        base_target_bet = r["base_target_bet"]
         dyn_slip = min(BASE_SLIP_CENTS, max(0.5, round(10.0 * (1.0 - avg_p), 1)))
         max_maker_p = min(avg_p + dyn_slip / 100.0, 0.99)
         taker_be_p = calc_weather_taker_be(avg_p)
@@ -699,11 +707,11 @@ def scan_weather_signals(
 
         if asks:
             best_ask = asks[0][0]
-            taker_liq = sum(ap * sz for ap, sz in asks if ap <= taker_be_p + 1e-6)
+            taker_sh_liq = sum(sz for ap, sz in asks if ap <= taker_be_p + 1e-6)
             empty_ask = False
         else:
             best_ask = r["cur_p"] if (0.02 < r["cur_p"] < 0.98) else avg_p
-            taker_liq, empty_ask = 0.0, True
+            taker_sh_liq, empty_ask = 0.0, True
 
         slip_c = round((best_ask - avg_p) * 100.0, 1)
         is_over_slip = (not empty_ask) and (slip_c > dyn_slip)
@@ -721,17 +729,16 @@ def scan_weather_signals(
         rec_lim_p = floor_tick(raw_lim, tick)
         rec_lim_c = round(rec_lim_p * 100.0, 1)
 
-        taker_bet_req = calc_anchored_target_bet(base_target_bet, avg_p, best_ask)
+        taker_sh_req, _ = calc_fixed_share_order(fixed_shares, best_ask, max_cap)
         is_taker_ok = (
             (not empty_ask)
             and (not is_stale_chase)
             and (best_ask <= taker_be_p + 1e-6)
-            and (taker_liq >= taker_bet_req)
+            and (taker_sh_liq >= taker_sh_req)
         )
 
         exec_p = best_ask if is_taker_ok else rec_lim_p
-        target_bet = calc_anchored_target_bet(base_target_bet, avg_p, exec_p)
-        target_shares = round(target_bet / exec_p, 1) if exec_p > 0 else 0.0
+        target_shares, target_bet = calc_fixed_share_order(fixed_shares, exec_p, max_cap)
         is_deep_drop = (not empty_ask) and (slip_c <= -DEEP_DROP_CENTS)
 
         tags = []
@@ -747,7 +754,7 @@ def scan_weather_signals(
             tags.append(f"🎯 KÊ LIMIT {rec_lim_c:.1f}¢")
 
         if is_deep_drop:
-            tags.append(f"📉 Giảm sâu ({slip_c:+.1f}¢) • Neo {target_shares:.1f}sh")
+            tags.append(f"📉 Giảm sâu ({slip_c:+.1f}¢) • Giữ {target_shares:.1f}sh (${target_bet:.2f})")
         if r["is_partial"]:
             tags.append("⚠️ Ví đã xả bớt")
 
@@ -773,7 +780,7 @@ def scan_weather_signals(
     }
 
 
-# ======================== ON-CHAIN MATCHING (UNIFIED) ========================
+# ======================== ON-CHAIN MATCHING (FIXED SHARES) ========================
 def _match_onchain(
     row: pd.Series,
     onchain_map: dict[str, dict[str, float]],
@@ -787,9 +794,10 @@ def _match_onchain(
 def apply_onchain_action_state(
     df: pd.DataFrame,
     onchain_map: dict[str, dict[str, float]],
+    max_cap: float = 0.0,
     topup_min: float = TOPUP_MIN_BET,
 ) -> tuple[pd.DataFrame, int]:
-    """Đối chiếu thuần On-chain cho Bảng 1 & 2, đồng bộ hoàn toàn cột Trạng thái với Bảng 3–5."""
+    """Đối chiếu thuần On-chain theo Shares cho Bảng 1 & 2, miễn nhiễm dao động giá sau khi vào lệnh."""
     if df.empty:
         return df, 0
     out = df.copy()
@@ -803,31 +811,34 @@ def apply_onchain_action_state(
         oc = _match_onchain(r, onchain_map)
 
         bet_amt = 0.0
+        sh_now = 0.0
         act_str = ""
         is_done = False
 
         if oc is not None:
             oc_cost = float(oc["cost"])
             oc_size = float(oc.get("size") or 0.0)
-            delta_usd = round(target - oc_cost, 2)
-            # Đối chiếu thêm theo Shares để không báo ➕ BƠM giả khi giá hồi sau lúc bắt đáy
-            if oc_size > 0 and target_sh > 0 and exec_p > 0:
-                delta_by_sh = round((target_sh - oc_size) * exec_p, 2)
-                delta = min(delta_usd, delta_by_sh)
-            else:
-                delta = delta_usd
+            rem_sh = round(target_sh - oc_size, 1)
+            delta_usd = round(rem_sh * exec_p, 2) if (rem_sh > 0 and exec_p > 0) else 0.0
 
-            if delta >= topup_min - 1e-6:
-                bet_amt = delta
-                act_str = f"➕ BƠM +${delta:.2f} | {r['base_action']}"
+            if max_cap > 0:
+                rem_cap = round(max_cap - oc_cost, 2)
+                if delta_usd > rem_cap:
+                    delta_usd = max(0.0, rem_cap)
+                    rem_sh = round(delta_usd / exec_p, 1) if exec_p > 0 else 0.0
+
+            if rem_sh >= TOPUP_MIN_SHARES - 1e-6 and delta_usd >= topup_min - 1e-6:
+                bet_amt = delta_usd
+                sh_now = rem_sh
+                act_str = f"➕ BƠM +{sh_now:.1f}sh (~${bet_amt:.2f}) | {r['base_action']}"
             else:
                 is_done = True
                 act_str = "✅ Đủ vị thế"
         else:
             bet_amt = target
+            sh_now = target_sh
             act_str = r["base_action"]
 
-        sh_now = round(bet_amt / exec_p, 1) if (bet_amt > 0 and exec_p > 0) else 0.0
         if (not is_done) and (not is_taker_ok) and (0 < sh_now < CLOB_MIN_LIMIT_SHARES):
             act_str += f" | ⚠️ {sh_now:.1f}sh < 5sh Limit"
 
@@ -844,7 +855,7 @@ def apply_onchain_action_state(
     out["bet_now"] = to_place
     out["shares_now"] = shares_place
     out["action"] = actions
-    out = out.sort_values(["_is_done", "bet_now"], ascending=[True, False], kind="stable").reset_index(drop=True)
+    out = out.sort_values(["_is_done", "shares_now", "bet_now"], ascending=[True, False, False], kind="stable").reset_index(drop=True)
     return out, int(sum(has_oc_flags))
 
 
@@ -895,7 +906,15 @@ with st.sidebar:
         help="Tự đối chiếu vị thế OPEN đang sống qua Polymarket Data API v2.",
     ).strip()
 
-    mult_in = st.number_input("Hệ số nhân vốn", min_value=0.01, max_value=1.00, value=DEFAULT_MULT, step=0.01, format="%.2f")
+    fixed_sh_in = st.number_input(
+        "Fixed Shares / kèo",
+        min_value=CLOB_MIN_LIMIT_SHARES,
+        max_value=100.0,
+        value=DEFAULT_FIXED_SHARES,
+        step=1.0,
+        format="%.1f",
+        help="Số shares cố định mỗi kèo (tối thiểu 5.0sh khớp sàn Limit Polymarket). Đề xuất cho quỹ $1,200: 12.0sh khởi điểm (Nấc 2: 15.0sh).",
+    )
     c1, c2 = st.columns(2)
     min_sh_in = c1.number_input(
         "Min Shares ví",
@@ -905,15 +924,32 @@ with st.sidebar:
         step=10,
         help="Lọc cụm Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ sang Bảng 4.",
     )
-    cap_in = c2.number_input("Trần ($)", min_value=2.0, value=DEFAULT_MAX_CAP, step=0.5, format="%.1f")
+    cap_in = c2.number_input(
+        "Trần cứng ($)",
+        min_value=0.0,
+        max_value=200.0,
+        value=DEFAULT_MAX_CAP,
+        step=1.0,
+        format="%.1f",
+        help="0 = tắt trần USD để giữ thuần Fixed Shares (không cắt vùng lãi 60–70¢).",
+    )
     min_res_h = st.number_input("Chặn sát giờ Resolve (h)", min_value=0.0, max_value=36.0, value=18.0, step=2.0)
+
+    est_min_usd = fixed_sh_in * MIN_PROB
+    est_avg_usd = fixed_sh_in * 0.566
+    est_max_usd = min(fixed_sh_in * MAX_PROB, cap_in) if cap_in > 0 else (fixed_sh_in * MAX_PROB)
+    est_buffer = fixed_sh_in * BUFFER_PER_SHARE_USD
+    est_killswitch = fixed_sh_in * KILLSWITCH_PER_SHARE_USD
+    cap_txt = f"Trần cứng `${cap_in:.1f}`" if cap_in > 0 else "Không trần USD (thuần Fixed Shares)"
 
     st.divider()
     st.markdown(
-        f"**🔒 Bộ lọc đang chạy**\n"
+        f"**🔒 Bộ lọc & Quản trị vốn**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
         f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(Half-size/Lô nhỏ tách Bảng 4)*\n"
-        f"- **Đi tiền:** `{mult_in:.2f}x` vốn ví • **Trần cứng `${cap_in:.1f}`** *(giá tăng khóa USD, giá giảm neo Shares theo ví gốc)*\n"
+        f"- **Đi lệnh:** **`{fixed_sh_in:.1f} shares/kèo`** • {cap_txt}\n"
+        f"- **Vốn/kèo (45–80¢):** `${est_min_usd:.2f}–${est_max_usd:.2f}` *(TB ~`${est_avg_usd:.2f}`)*\n"
+        f"- **Vốn đệm chuẩn:** ~`${est_buffer:,.0f}` • **Kill-Switch:** ~`-${est_killswitch:,.0f}`\n"
         f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
         f"- **Theo dõi riêng:** `<{min_res_h:.0f}h` Resolve (Bảng 3), trượt `>{BASE_SLIP_CENTS:.1f}¢` (Bảng 2), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
@@ -946,7 +982,7 @@ if scan_clicked or st.session_state["res"] is None:
                     my_raw_open = f_mine.result() if f_mine is not None else []
 
                 st.session_state["res"] = scan_weather_signals(
-                    resolved_addr, mult_in, float(min_sh_in), cap_in, min_res_h, raw_open
+                    resolved_addr, float(fixed_sh_in), float(min_sh_in), float(cap_in), min_res_h, raw_open
                 )
                 st.session_state["resolved_info"] = (resolved_addr, resolved_label)
                 st.session_state["last_scan"] = datetime.now(VN_TZ).strftime("%H:%M:%S • %d/%m/%Y")
@@ -971,8 +1007,8 @@ res = st.session_state["res"]
 if res is not None:
     onchain_map = st.session_state["onchain_map"]
 
-    valid_df, valid_oc_cnt = apply_onchain_action_state(res["valid"], onchain_map, TOPUP_MIN_BET)
-    slip_df, slip_oc_cnt = apply_onchain_action_state(res["slip"], onchain_map, TOPUP_MIN_BET)
+    valid_df, valid_oc_cnt = apply_onchain_action_state(res["valid"], onchain_map, float(cap_in), TOPUP_MIN_BET)
+    slip_df, slip_oc_cnt = apply_onchain_action_state(res["slip"], onchain_map, float(cap_in), TOPUP_MIN_BET)
     near_df, near_oc_cnt = annotate_watch_table(
         res["near_resolve"], onchain_map, sort_by=["hours_left"], ascending=[True]
     )
@@ -1006,7 +1042,7 @@ if res is not None:
 
     def render_action_table(df_in: pd.DataFrame) -> None:
         cols = [
-            "entered_status", "city", "bracket", "bet_now", "shares_now", "action",
+            "entered_status", "city", "bracket", "shares_now", "bet_now", "action",
             "avg_c", "best_ask_c", "slip_c", "rec_lim_c", "whale_shares", "cost",
             "countdown", "ago_str", "title", "url",
         ]
@@ -1018,8 +1054,8 @@ if res is not None:
                 "entered_status": st.column_config.TextColumn("Trạng thái", width="medium"),
                 "city": st.column_config.TextColumn("Thành phố", width="small"),
                 "bracket": st.column_config.TextColumn("🌡️ Ô nhiệt độ", width="small"),
-                "bet_now": st.column_config.NumberColumn("Vào ($)", format="$%.2f"),
-                "shares_now": st.column_config.NumberColumn("Shares", format="%.1f sh"),
+                "shares_now": st.column_config.NumberColumn("Vào (Shares)", format="%.1f sh"),
+                "bet_now": st.column_config.NumberColumn("Ước tính ($)", format="$%.2f"),
                 "action": st.column_config.TextColumn("Hướng dẫn", width="medium"),
                 "avg_c": st.column_config.NumberColumn("Ví gốc", format="%.1f¢"),
                 "best_ask_c": st.column_config.NumberColumn("Ask", format="%.1f¢"),
