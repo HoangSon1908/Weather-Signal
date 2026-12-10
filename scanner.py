@@ -22,7 +22,7 @@ DEFAULT_WALLET = "BeresBalu"
 DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
 DEFAULT_FIXED_SHARES = 12.0    # Thuần Fixed Shares cho quỹ $1,200 (~24% vốn đệm ~$290, ~$6.8/kèo TB)
 DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ
-DEFAULT_MAX_CAP = 0.0          # Trần cứng USD/kèo (0 = tắt để giữ nguyên động cơ lãi 60–70¢)
+DEFAULT_MAX_CAP = 8.4          # Trần cứng USD/kèo (0 = tắt để giữ nguyên động cơ lãi 60–70¢)
 TOPUP_MIN_BET = 1.0            # Ngưỡng USD tối thiểu để báo ➕ BƠM (sàn CLOB $1)
 TOPUP_MIN_SHARES = 0.5         # Ngưỡng chênh Shares tối thiểu để tránh báo ➕ BƠM lặt vặt
 CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limit Polymarket
