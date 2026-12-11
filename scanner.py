@@ -73,7 +73,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.7"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.8"})
     return sess
 
 
@@ -613,7 +613,9 @@ def scan_weather_signals(
             "age_h": age_h,
         })
 
-    # Phân luồng theo đúng bản chất chiến lược: Phạm vi/Hedge -> Size -> Sát giờ Resolve -> Dải giá
+    # Phân luồng chuẩn:
+    # 1. Cổng cứng nền tảng (Hedge / Weather / Cửa Yes / Dải giá 45–80%) -> Bảng 5 nếu vi phạm
+    # 2. Tầng theo dõi phụ (đã 100% đạt chuẩn dải giá 45–80%): Size -> Bảng 4, Sát giờ -> Bảng 3
     passed: list[dict] = []
     near_resolve_list: list[dict] = []
     half_size_list: list[dict] = []
@@ -624,6 +626,7 @@ def scan_weather_signals(
         is_near = r["hours_left"] is not None and r["hours_left"] < min_res_h
         is_out_price = r["avg_p"] < MIN_PROB or r["avg_p"] > MAX_PROB
         p_lbl = fmt_boundary_cents(r["avg_p"])
+        r["_is_paper_track"] = False
 
         if is_hedged:
             r["category"] = "⚖️ Hedge 2 đầu"
@@ -640,14 +643,32 @@ def scan_weather_signals(
             r["note"] = "Chiến lược chỉ đánh cửa Yes"
             other_list.append(r)
             continue
+        if is_out_price:
+            r["category"] = "📏 Ngoài 45–80%"
+            notes = []
+            if 0.40 <= r["avg_p"] < MIN_PROB:
+                r["_is_paper_track"] = True
+                notes.append(f"Dưới sàn 45% ({p_lbl}) • Paper-track 40–45¢")
+            elif r["avg_p"] < 0.40:
+                notes.append(f"Dưới sàn 45% ({p_lbl})")
+            else:
+                notes.append(f"Trên trần 80% ({p_lbl})")
+            if r["whale_shares"] < min_whale_shares:
+                notes.append(f"Lô nhỏ ({r['whale_shares']:.0f}sh)")
+            if is_near:
+                notes.append(f"⏰ Sát giờ (<{min_res_h:.0f}h)")
+            if r["is_partial"]:
+                notes.append("⚠️ Ví xả bớt")
+            r["note"] = " • ".join(notes)
+            other_list.append(r)
+            continue
 
+        # 100% kèo xuống tới tầng dưới đây đã đạt chuẩn dải giá 45–80%
         if r["whale_shares"] < min_whale_shares:
             r["tier"] = "🧩 Half-size" if r["whale_shares"] >= 60.0 else "🔹 Lô nhỏ"
             notes = []
             if is_near:
                 notes.append(f"⏰ Sát giờ (<{min_res_h:.0f}h)")
-            if is_out_price:
-                notes.append(f"Ngoài 45–80% ({p_lbl})")
             if r["is_partial"]:
                 notes.append("⚠️ Ví xả bớt")
             r["note"] = " • ".join(notes) if notes else "Đủ giờ & dải giá"
@@ -655,26 +676,8 @@ def scan_weather_signals(
             continue
 
         if is_near:
-            notes = []
-            if is_out_price:
-                notes.append(f"Ngoài 45–80% ({p_lbl})")
-            else:
-                notes.append("Đạt chuẩn Full-size")
-            if r["is_partial"]:
-                notes.append("⚠️ Ví xả bớt")
-            r["note"] = " • ".join(notes)
+            r["note"] = "Đạt chuẩn Full-size • ⚠️ Ví xả bớt" if r["is_partial"] else "Đạt chuẩn Full-size"
             near_resolve_list.append(r)
-            continue
-
-        if is_out_price:
-            r["category"] = "📏 Ngoài 45–80%"
-            if 0.40 <= r["avg_p"] < MIN_PROB:
-                r["note"] = f"Dưới sàn 45% ({p_lbl}) • Paper-track 40–45¢"
-            elif r["avg_p"] < 0.40:
-                r["note"] = f"Dưới sàn 45% ({p_lbl})"
-            else:
-                r["note"] = f"Trên trần 80% ({p_lbl})"
-            other_list.append(r)
             continue
 
         passed.append(r)
@@ -950,7 +953,7 @@ with st.sidebar:
         f"- **Đi lệnh:** **`{fixed_sh_in:.1f} shares/kèo`** • {cap_txt}\n"
         f"- **Vốn/kèo (45–80¢):** `${est_min_usd:.2f}–${est_max_usd:.2f}` *(TB ~`${est_avg_usd:.2f}`)*\n"
         f"- **Vốn đệm chuẩn:** ~`${est_buffer:,.0f}` • **Kill-Switch:** ~`-${est_killswitch:,.0f}`\n"
-        f"- **Giá:** `45%–80%` • **Phí Taker:** `1%·p·(1-p)`\n"
+        f"- **Giá:** `45%–80%` *(cổng cứng trước Bảng 3 & 4)* • **Phí Taker:** `1%·p·(1-p)`\n"
         f"- **Theo dõi riêng:** `<{min_res_h:.0f}h` Resolve (Bảng 3), trượt `>{BASE_SLIP_CENTS:.1f}¢` (Bảng 2), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
 
@@ -1016,7 +1019,10 @@ if res is not None:
         res["half_size"], onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
     )
     other_df, other_oc_cnt = annotate_watch_table(
-        res["other"], onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
+        res["other"],
+        onchain_map,
+        sort_by=["_is_paper_track", "whale_shares", "hours_left"],
+        ascending=[False, False, True],
     )
 
     need_cnt = int((~valid_df["_is_done"]).sum()) if not valid_df.empty else 0
