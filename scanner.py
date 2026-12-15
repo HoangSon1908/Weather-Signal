@@ -1,7 +1,3 @@
-
-
-PY icon
-weather_signal_scanner_v30
 import math
 import re
 import time
