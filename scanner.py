@@ -1,3 +1,7 @@
+
+
+PY icon
+weather_signal_scanner_v30
 import math
 import re
 import time
@@ -20,9 +24,9 @@ st.set_page_config(
 # ======================== FIXED STRATEGY CONSTANTS ========================
 DEFAULT_WALLET = "BeresBalu"
 DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
-DEFAULT_FIXED_SHARES = 12.0    # Thuần Fixed Shares cho quỹ $1,200 (~24% vốn đệm ~$290, ~$6.8/kèo TB)
+DEFAULT_FIXED_SHARES = 9.0     # Thuần Fixed Shares (~$5.0/kèo TB, Max $7.20 ở 80¢, không cắt vùng lãi 55–80¢)
 DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ
-DEFAULT_MAX_CAP = 8.4          # Trần cứng USD/kèo (0 = tắt để giữ nguyên động cơ lãi 60–70¢)
+DEFAULT_MAX_CAP = 0.0          # 0 = tắt trần USD để giữ thuần Fixed Shares (đặt 5.0 nếu muốn khóa cứng lỗ/kèo)
 TOPUP_MIN_BET = 1.0            # Ngưỡng USD tối thiểu để báo ➕ BƠM (sàn CLOB $1)
 TOPUP_MIN_SHARES = 0.5         # Ngưỡng chênh Shares tối thiểu để tránh báo ➕ BƠM lặt vặt
 CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limit Polymarket
@@ -73,7 +77,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/2.8"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/3.0"})
     return sess
 
 
@@ -117,7 +121,7 @@ def calc_fixed_share_order(fixed_shares: float, exec_p: float, max_cap: float = 
     """
     Tính (target_shares, target_bet) theo cơ chế Fixed Shares:
     - Giá giảm (exec_p < avg_p): giữ nguyên fixed_shares -> tự động co nhỏ USD rủi ro (chống Adverse Selection).
-    - Giá tăng / vùng 60-70¢: giữ nguyên fixed_shares để không tự cắt biên lãi; chỉ cắt nếu bật max_cap > 0.
+    - Vùng giá 55–80¢: giữ nguyên fixed_shares để không cắt động cơ lãi; chỉ kẹp trần nếu bật max_cap > 0.
     """
     if fixed_shares <= 0 or exec_p <= 0:
         return 0.0, 0.0
@@ -914,9 +918,9 @@ with st.sidebar:
         min_value=CLOB_MIN_LIMIT_SHARES,
         max_value=100.0,
         value=DEFAULT_FIXED_SHARES,
-        step=1.0,
+        step=0.5,
         format="%.1f",
-        help="Số shares cố định mỗi kèo (tối thiểu 5.0sh khớp sàn Limit Polymarket). Đề xuất cho quỹ $1,200: 12.0sh khởi điểm (Nấc 2: 15.0sh).",
+        help="Mặc định 9.0sh thuần Fixed Shares (~$5.0/kèo TB, Max $7.20 ở 80¢) để giữ trọn động cơ lãi vùng 55–80¢. Chỉ nâng lên 12sh+ khi OOS hết tháng 12 đạt Z >= +1.65.",
     )
     c1, c2 = st.columns(2)
     min_sh_in = c1.number_input(
@@ -932,27 +936,27 @@ with st.sidebar:
         min_value=0.0,
         max_value=200.0,
         value=DEFAULT_MAX_CAP,
-        step=1.0,
+        step=0.5,
         format="%.1f",
-        help="0 = tắt trần USD để giữ thuần Fixed Shares (không cắt vùng lãi 60–70¢).",
+        help="0 = tắt trần USD để giữ thuần Fixed Shares (không cắt vùng lãi 55–80¢). Đặt >0 nếu muốn khóa cứng trần lỗ/kèo.",
     )
     min_res_h = st.number_input("Chặn sát giờ Resolve (h)", min_value=0.0, max_value=36.0, value=18.0, step=2.0)
 
-    est_min_usd = fixed_sh_in * MIN_PROB
-    est_avg_usd = fixed_sh_in * 0.566
-    est_max_usd = min(fixed_sh_in * MAX_PROB, cap_in) if cap_in > 0 else (fixed_sh_in * MAX_PROB)
-    est_buffer = fixed_sh_in * BUFFER_PER_SHARE_USD
-    est_killswitch = fixed_sh_in * KILLSWITCH_PER_SHARE_USD
+    _, est_min_usd = calc_fixed_share_order(fixed_sh_in, MIN_PROB, cap_in)
+    eff_avg_sh, est_avg_usd = calc_fixed_share_order(fixed_sh_in, 0.566, cap_in)
+    _, est_max_usd = calc_fixed_share_order(fixed_sh_in, MAX_PROB, cap_in)
+    est_buffer = eff_avg_sh * BUFFER_PER_SHARE_USD
+    est_killswitch = eff_avg_sh * KILLSWITCH_PER_SHARE_USD
     cap_txt = f"Trần cứng `${cap_in:.1f}`" if cap_in > 0 else "Không trần USD (thuần Fixed Shares)"
 
     st.divider()
     st.markdown(
-        f"**🔒 Bộ lọc & Quản trị vốn**\n"
+        f"**🔒 Bộ lọc & Quản trị vốn (OOS T12)**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
         f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(Half-size/Lô nhỏ tách Bảng 4)*\n"
         f"- **Đi lệnh:** **`{fixed_sh_in:.1f} shares/kèo`** • {cap_txt}\n"
-        f"- **Vốn/kèo (45–80¢):** `${est_min_usd:.2f}–${est_max_usd:.2f}` *(TB ~`${est_avg_usd:.2f}`)*\n"
-        f"- **Vốn đệm chuẩn:** ~`${est_buffer:,.0f}` • **Kill-Switch:** ~`-${est_killswitch:,.0f}`\n"
+        f"- **Vốn/kèo (45–80¢):** `${est_min_usd:.2f}–${est_max_usd:.2f}` *(TB ~`${est_avg_usd:.2f}` / `{eff_avg_sh:.1f}sh`)*\n"
+        f"- **Vốn đệm chuẩn:** ~`${est_buffer:,.0f}` • **Kill-Switch (30d P95):** ~`-${est_killswitch:,.0f}`\n"
         f"- **Giá:** `45%–80%` *(cổng cứng trước Bảng 3 & 4)* • **Phí Taker:** `1%·p·(1-p)`\n"
         f"- **Theo dõi riêng:** `<{min_res_h:.0f}h` Resolve (Bảng 3), trượt `>{BASE_SLIP_CENTS:.1f}¢` (Bảng 2), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
