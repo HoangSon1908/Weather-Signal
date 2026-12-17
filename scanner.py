@@ -711,7 +711,7 @@ def scan_weather_signals(
 
         if asks:
             best_ask = asks[0][0]
-            taker_sh_liq = sum(sz for ap, sz in asks if ap <= taker_be_p + 1e-6)
+            taker_sh_liq = sum(sz for ap, sz in asks if ap <= taker_max_p + 1e-6)
             empty_ask = False
         else:
             best_ask = r["cur_p"] if (0.02 < r["cur_p"] < 0.98) else avg_p
@@ -737,7 +737,7 @@ def scan_weather_signals(
         is_taker_ok = (
             (not empty_ask)
             and (not is_stale_chase)
-            and (best_ask <= taker_be_p + 1e-6)
+            and (best_ask <= taker_max_p + 1e-6)
             and (taker_sh_liq >= taker_sh_req)
         )
 
@@ -753,7 +753,7 @@ def scan_weather_signals(
         elif is_stale_chase:
             tags.append(f"⏳ Cũ ({r['age_h']:.1f}h) → Kê {rec_lim_c:.1f}¢")
         elif is_taker_ok:
-            tags.append(f"⚡ MUA NGAY (≤{taker_be_p * 100:.1f}¢)")
+            tags.append(f"⚡ MUA NGAY (≤{taker_max_p * 100:.1f}¢)")
         else:
             tags.append(f"🎯 KÊ LIMIT {rec_lim_c:.1f}¢")
 
