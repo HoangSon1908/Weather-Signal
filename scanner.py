@@ -34,7 +34,8 @@ MIN_PROB = 0.45                # Sàn 45% (giữ bảo thủ; vùng 40-45% chỉ
 MAX_PROB = 0.80                # Trần 80%
 BASE_SLIP_CENTS = 2.0          # Trượt giá Maker tối đa cơ sở (2.0¢)
 DEEP_DROP_CENTS = 5.0          # Gắn nhãn cảnh báo 📉 Giảm sâu khi Ask tụt >= 5.0¢ so với ví gốc
-STALE_HOURS = 4.0              # Ví ngừng gom > 4h mà giá tăng -> chỉ kê Limit
+STALE_HOURS = 12.0              # Ví ngừng gom > 4h mà giá tăng -> chỉ kê Limit
+TAKER_MAX_SLIP_CENTS = 0.5   # Cho phép Taker khi Ask <= avg_p + 0.5¢
 HEDGE_MIN_USDC = 10.0          # Bỏ qua dust < $10 khi phát hiện Hedge 2 đầu
 PARTIAL_EXIT_RATIO = 0.85
 GAMMA_CACHE_TTL = 1200         # 20 phút
@@ -689,7 +690,7 @@ def scan_weather_signals(
         avg_p = r["avg_p"]
         dyn_slip = min(BASE_SLIP_CENTS, max(0.5, round(10.0 * (1.0 - avg_p), 1)))
         max_maker_p = min(avg_p + dyn_slip / 100.0, 0.99)
-        taker_be_p = calc_weather_taker_be(avg_p)
+        taker_max_p = min(avg_p + TAKER_MAX_SLIP_CENTS / 100.0, 0.99)
 
         book = books.get(r["tid"], {})
         tick = sf(book.get("tick_size"), 0.01)
