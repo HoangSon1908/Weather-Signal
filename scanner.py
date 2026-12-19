@@ -21,21 +21,21 @@ st.set_page_config(
 DEFAULT_WALLET = "BeresBalu"
 DEFAULT_MY_WALLET = "0x474D6503CD4867D611b012ED6c8a6fAAaf5e6b5f"
 DEFAULT_FIXED_SHARES = 9.0     # Thuần Fixed Shares (~$5.0/kèo TB, Max $7.20 ở 80¢, không cắt vùng lãi 55–80¢)
-DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ
+DEFAULT_MIN_WHALE_SHARES = 120 # Lọc Full-size (>=120sh), chặn Half-size (75sh) & Lô nhỏ trước cả dải giá
 DEFAULT_MAX_CAP = 0.0          # 0 = tắt trần USD để giữ thuần Fixed Shares (đặt 5.0 nếu muốn khóa cứng lỗ/kèo)
 TOPUP_MIN_BET = 1.0            # Ngưỡng USD tối thiểu để báo ➕ BƠM (sàn CLOB $1)
 TOPUP_MIN_SHARES = 0.5         # Ngưỡng chênh Shares tối thiểu để tránh báo ➕ BƠM lặt vặt
 CLOB_MIN_LIMIT_SHARES = 5.0    # Sàn tối thiểu 5 shares khi kê lệnh Limit Polymarket
 
 BUFFER_PER_SHARE_USD = 24.0    # Vốn đệm an toàn ~PeakLock(22 kèo) + P99 90d MDD (~1/4 Shrunk-Kelly)
-KILLSWITCH_PER_SHARE_USD = 7.0 # Ngưỡng Kill-Switch ~30d Bootstrap P95 MDD
+KILLSWITCH_PER_SHARE_USD = 7.0 # Ngưỡng Kill-Switch ~30d Bootstrap P95 MDDA
 
-MIN_PROB = 0.45                # Sàn 45% (giữ bảo thủ; vùng 40-45% chỉ Paper-track ở Bảng 5)
+MIN_PROB = 0.45                # Sàn 45% (giữ bảo thủ; vùng 40–45% Full-size chỉ Paper-track ở Bảng 4)
 MAX_PROB = 0.80                # Trần 80%
 BASE_SLIP_CENTS = 2.0          # Trượt giá Maker tối đa cơ sở (2.0¢)
 DEEP_DROP_CENTS = 5.0          # Gắn nhãn cảnh báo 📉 Giảm sâu khi Ask tụt >= 5.0¢ so với ví gốc
-STALE_HOURS = 12.0              # Ví ngừng gom > 4h mà giá tăng -> chỉ kê Limit
-TAKER_MAX_SLIP_CENTS = 0.5   # Cho phép Taker khi Ask <= avg_p + 0.5¢
+STALE_HOURS = 12.0             # Ví ngừng gom > 12h mà giá tăng -> chỉ kê Limit
+TAKER_MAX_SLIP_CENTS = 0.5     # Cho phép Taker khi Ask <= avg_p + 0.5¢
 HEDGE_MIN_USDC = 10.0          # Bỏ qua dust < $10 khi phát hiện Hedge 2 đầu
 PARTIAL_EXIT_RATIO = 0.85
 GAMMA_CACHE_TTL = 1200         # 20 phút
@@ -74,7 +74,7 @@ def get_session() -> requests.Session:
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
     sess.mount("https://", adapter)
-    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/3.0"})
+    sess.headers.update({"Accept": "application/json", "User-Agent": "Weather-Signal-Scanner/3.1"})
     return sess
 
 
@@ -614,11 +614,16 @@ def scan_weather_signals(
             "age_h": age_h,
         })
 
-    # Phân luồng chuẩn:
-    # 1. Cổng cứng nền tảng (Hedge / Weather / Cửa Yes / Dải giá 45–80%) -> Bảng 5 nếu vi phạm
-    # 2. Tầng theo dõi phụ (đã 100% đạt chuẩn dải giá 45–80%): Size -> Bảng 4, Sát giờ -> Bảng 3
+    # Phễu phân luồng 6 bậc từ TỆ NHẤT -> TỐT NHẤT:
+    # 6. Rác cứng (Hedge 2 đầu / Ngoài Weather / Cửa No)
+    # 5. Half-Size & Lô nhỏ (< min_whale_shares) — chặn trước Ngoài dải để không nhầm kèo sát biên 45%
+    # 4. Ngoài dải giá 45–80% (100% Full-size, giữ sạch nhóm Paper-track 40–45¢)
+    # 3. Sát giờ Resolve (< min_res_h) — 100% Full-size & đúng dải 45–80%
+    # 2. Quá trượt giá (> +2.0¢) — Chỉ kê Limit
+    # 1. Hợp lệ vào ngay
     passed: list[dict] = []
     near_resolve_list: list[dict] = []
+    out_price_list: list[dict] = []
     half_size_list: list[dict] = []
     other_list: list[dict] = []
 
@@ -629,6 +634,7 @@ def scan_weather_signals(
         p_lbl = fmt_boundary_cents(r["avg_p"])
         r["_is_paper_track"] = False
 
+        # Bậc 6: Rác cứng
         if is_hedged:
             r["category"] = "⚖️ Hedge 2 đầu"
             r["note"] = "Ví gốc đang giữ cả 2 đầu Yes/No"
@@ -644,30 +650,15 @@ def scan_weather_signals(
             r["note"] = "Chiến lược chỉ đánh cửa Yes"
             other_list.append(r)
             continue
-        if is_out_price:
-            r["category"] = "📏 Ngoài 45–80%"
-            notes = []
-            if 0.40 <= r["avg_p"] < MIN_PROB:
-                r["_is_paper_track"] = True
-                notes.append(f"Dưới sàn 45% ({p_lbl}) • Paper-track 40–45¢")
-            elif r["avg_p"] < 0.40:
-                notes.append(f"Dưới sàn 45% ({p_lbl})")
-            else:
-                notes.append(f"Trên trần 80% ({p_lbl})")
-            if r["whale_shares"] < min_whale_shares:
-                notes.append(f"Lô nhỏ ({r['whale_shares']:.0f}sh)")
-            if is_near:
-                notes.append(f"⏰ Sát giờ (<{min_res_h:.0f}h)")
-            if r["is_partial"]:
-                notes.append("⚠️ Ví xả bớt")
-            r["note"] = " • ".join(notes)
-            other_list.append(r)
-            continue
 
-        # 100% kèo xuống tới tầng dưới đây đã đạt chuẩn dải giá 45–80%
+        # Bậc 5: Half-Size & Lô nhỏ (chặn trước Ngoài dải, liệt kê đủ mọi lỗi vi phạm kèm theo)
         if r["whale_shares"] < min_whale_shares:
             r["tier"] = "🧩 Half-size" if r["whale_shares"] >= 60.0 else "🔹 Lô nhỏ"
             notes = []
+            if r["avg_p"] < MIN_PROB:
+                notes.append(f"Dưới sàn 45% ({p_lbl})")
+            elif r["avg_p"] > MAX_PROB:
+                notes.append(f"Trên trần 80% ({p_lbl})")
             if is_near:
                 notes.append(f"⏰ Sát giờ (<{min_res_h:.0f}h)")
             if r["is_partial"]:
@@ -676,6 +667,28 @@ def scan_weather_signals(
             half_size_list.append(r)
             continue
 
+        # Bậc 4: Ngoài dải giá 45–80% (100% kèo xuống tới đây đã đạt Full-size)
+        if is_out_price:
+            notes = []
+            if 0.40 <= r["avg_p"] < MIN_PROB:
+                r["_is_paper_track"] = True
+                r["band_lbl"] = "🧪 Paper-track 40–45¢"
+                notes.append(f"Dưới sàn 45% ({p_lbl}) • Paper-track 40–45¢")
+            elif r["avg_p"] < 0.40:
+                r["band_lbl"] = "📉 Dưới 40%"
+                notes.append(f"Dưới sàn 45% ({p_lbl})")
+            else:
+                r["band_lbl"] = "📈 Trên 80%"
+                notes.append(f"Trên trần 80% ({p_lbl})")
+            if is_near:
+                notes.append(f"⏰ Sát giờ (<{min_res_h:.0f}h)")
+            if r["is_partial"]:
+                notes.append("⚠️ Ví xả bớt")
+            r["note"] = " • ".join(notes)
+            out_price_list.append(r)
+            continue
+
+        # Bậc 3: Sát giờ Resolve (< 18h) — 100% Full-size & đúng dải 45–80%
         if is_near:
             r["note"] = "Đạt chuẩn Full-size • ⚠️ Ví xả bớt" if r["is_partial"] else "Đạt chuẩn Full-size"
             near_resolve_list.append(r)
@@ -778,6 +791,7 @@ def scan_weather_signals(
         "valid": pd.DataFrame(valid_list),
         "slip": pd.DataFrame(slip_list),
         "near_resolve": pd.DataFrame(near_resolve_list),
+        "out_price": pd.DataFrame(out_price_list),
         "half_size": pd.DataFrame(half_size_list),
         "other": pd.DataFrame(other_list),
         "alive_count": len(rows),
@@ -869,7 +883,7 @@ def annotate_watch_table(
     sort_by: list[str],
     ascending: list[bool],
 ) -> tuple[pd.DataFrame, int]:
-    """Gắn trạng thái On-chain cho Bảng 3–5 và đẩy kèo đã vào lên đầu."""
+    """Gắn trạng thái On-chain cho Bảng 3–6 và đẩy kèo đã vào lên đầu."""
     if df.empty:
         return df, 0
     out = df.copy()
@@ -926,7 +940,7 @@ with st.sidebar:
         max_value=1000,
         value=DEFAULT_MIN_WHALE_SHARES,
         step=10,
-        help="Lọc cụm Full-size (>=120sh), tách riêng Half-size (75sh) & Lô nhỏ sang Bảng 4.",
+        help="Chặn Half-size (75sh) & Lô nhỏ trước cả lọc dải giá (đẩy vào Bảng 5 thu gọn).",
     )
     cap_in = c2.number_input(
         "Trần cứng ($)",
@@ -950,12 +964,11 @@ with st.sidebar:
     st.markdown(
         f"**🔒 Bộ lọc & Quản trị vốn (OOS T12)**\n"
         f"- **Kèo:** `WEATHER_TEMP` — Cửa **Yes**\n"
-        f"- **Lọc ví gốc:** `≥ {min_sh_in:,.0f} shares` *(Half-size/Lô nhỏ tách Bảng 4)*\n"
+        f"- **Thứ tự chặn (tệ → tốt):** Rác/Hedge (B6) → `< {min_sh_in:,.0f}sh` (B5) → Ngoài `45–80%` (B4) → `<{min_res_h:.0f}h` (B3) → Trượt `>{BASE_SLIP_CENTS:.1f}¢` (B2)\n"
         f"- **Đi lệnh:** **`{fixed_sh_in:.1f} shares/kèo`** • {cap_txt}\n"
         f"- **Vốn/kèo (45–80¢):** `${est_min_usd:.2f}–${est_max_usd:.2f}` *(TB ~`${est_avg_usd:.2f}` / `{eff_avg_sh:.1f}sh`)*\n"
         f"- **Vốn đệm chuẩn:** ~`${est_buffer:,.0f}` • **Kill-Switch (30d P95):** ~`-${est_killswitch:,.0f}`\n"
-        f"- **Giá:** `45%–80%` *(cổng cứng trước Bảng 3 & 4)* • **Phí Taker:** `1%·p·(1-p)`\n"
-        f"- **Theo dõi riêng:** `<{min_res_h:.0f}h` Resolve (Bảng 3), trượt `>{BASE_SLIP_CENTS:.1f}¢` (Bảng 2), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
+        f"- **Khớp lệnh:** Taker `≤ +{TAKER_MAX_SLIP_CENTS:.1f}¢` (phí `1%·p·(1-p)`), kèo cũ `>{STALE_HOURS:.0f}h`, giảm sâu `≤-{DEEP_DROP_CENTS:.0f}¢`"
     )
 
 
@@ -1016,14 +1029,17 @@ if res is not None:
     near_df, near_oc_cnt = annotate_watch_table(
         res["near_resolve"], onchain_map, sort_by=["hours_left"], ascending=[True]
     )
+    out_price_df, out_price_oc_cnt = annotate_watch_table(
+        res["out_price"],
+        onchain_map,
+        sort_by=["_is_paper_track", "whale_shares", "hours_left"],
+        ascending=[False, False, True],
+    )
     half_df, half_oc_cnt = annotate_watch_table(
         res["half_size"], onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
     )
     other_df, other_oc_cnt = annotate_watch_table(
-        res["other"],
-        onchain_map,
-        sort_by=["_is_paper_track", "whale_shares", "hours_left"],
-        ascending=[False, False, True],
+        res["other"], onchain_map, sort_by=["whale_shares", "hours_left"], ascending=[False, True]
     )
 
     need_cnt = int((~valid_df["_is_done"]).sum()) if not valid_df.empty else 0
@@ -1043,8 +1059,9 @@ if res is not None:
         f"**Phễu kèo đang sống ({res['alive_count']}):** "
         f"🟢🟡 Đạt chuẩn **{len(valid_df) + len(slip_df)}** • "
         f"⏰ Sát giờ `{len(near_df)}` • "
+        f"📏 Ngoài 45–80% (Full) `{len(out_price_df)}` • "
         f"🧩 Half/Lô nhỏ `{len(half_df)}` • "
-        f"⚪ Ngoài giá & Khác `{len(other_df)}`"
+        f"⚪ Rác/Khác `{len(other_df)}`"
     )
 
     def render_action_table(df_in: pd.DataFrame) -> None:
@@ -1118,6 +1135,7 @@ if res is not None:
             column_config=col_cfg,
         )
 
+    # ---- BẢNG HÀNH ĐỘNG (HIỆN TRỰC TIẾP) ----
     v_badge = f" • 🔗 {valid_oc_cnt} đã vào" if valid_oc_cnt > 0 else ""
     st.subheader(f"🟢 1. Kèo Hợp Lệ Vào Ngay ({len(valid_df)}{v_badge})")
     if valid_df.empty:
@@ -1130,17 +1148,30 @@ if res is not None:
         st.subheader(f"🟡 2. Quá Trượt Giá — Chỉ Kê Limit ({len(slip_df)}{s_badge})")
         render_action_table(slip_df)
 
+    # ---- CÁC BẢNG BỊ CHẶN (THU GỌN MẶC ĐỊNH ĐỂ GIỮ KỶ LUẬT) ----
+    has_blocked = any(not d.empty for d in (near_df, out_price_df, half_df, other_df))
+    if has_blocked:
+        st.divider()
+        st.caption("🔒 **Các bảng bị chặn** — Thu gọn mặc định để giữ kỷ luật (chỉ mở khi cần đối chiếu / Paper-track)")
+
     if not near_df.empty:
         n_badge = f" • 🔗 {near_oc_cnt} đã vào" if near_oc_cnt > 0 else ""
-        st.subheader(f"⏰ 3. Sát Giờ Resolve (< {min_res_h:.0f}h) — Full-Size ({len(near_df)}{n_badge})")
-        render_watch_table(near_df)
+        with st.expander(f"⏰ 3. Sát Giờ Resolve (< {min_res_h:.0f}h) — Full-Size ({len(near_df)}{n_badge})", expanded=False):
+            render_watch_table(near_df)
+
+    if not out_price_df.empty:
+        op_badge = f" • 🔗 {out_price_oc_cnt} đã vào" if out_price_oc_cnt > 0 else ""
+        pt_cnt = int(out_price_df["_is_paper_track"].sum())
+        pt_badge = f" • 🧪 {pt_cnt} Paper-track 40–45¢" if pt_cnt > 0 else ""
+        with st.expander(f"📏 4. Ngoài Dải Giá 45–80% — Full-Size ({len(out_price_df)}{pt_badge}{op_badge})", expanded=False):
+            render_watch_table(out_price_df, extra_col=("band_lbl", "Vùng giá"))
 
     if not half_df.empty:
         h_badge = f" • 🔗 {half_oc_cnt} đã vào" if half_oc_cnt > 0 else ""
-        st.subheader(f"🧩 4. Half-Size & Lô Nhỏ (< {min_sh_in:,.0f} shares) ({len(half_df)}{h_badge})")
-        render_watch_table(half_df, extra_col=("tier", "Phân loại"))
+        with st.expander(f"🧩 5. Half-Size & Lô Nhỏ (< {min_sh_in:,.0f} shares) ({len(half_df)}{h_badge})", expanded=False):
+            render_watch_table(half_df, extra_col=("tier", "Phân loại"))
 
     if not other_df.empty:
         o_badge = f" • 🔗 {other_oc_cnt} đã vào" if other_oc_cnt > 0 else ""
-        st.subheader(f"⚪ 5. Ngoài Dải Giá 45–80% & Khác ({len(other_df)}{o_badge})")
-        render_watch_table(other_df, extra_col=("category", "Nhóm lọc"), show_outcome=True)
+        with st.expander(f"⚪ 6. Hedge / Ngoài Weather / Cửa No ({len(other_df)}{o_badge})", expanded=False):
+            render_watch_table(other_df, extra_col=("category", "Nhóm lọc"), show_outcome=True)
